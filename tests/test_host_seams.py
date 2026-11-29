@@ -497,3 +497,45 @@ async def test_an_import_budget_deferral_parks_the_source_pending_with_its_reaso
         assert props[_host.PENDING_REASON_PROP] == _host.PENDING_REASON_IMPORT_BUDGET
     finally:
         store.close()
+
+
+def test_the_oversized_file_error_is_the_gateways() -> None:
+    from kiro_crew.knowledge.ingestion import FileTooLargeError
+
+    assert _host.FileTooLargeError is FileTooLargeError
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("make_exc", "logs_error"),
+    [
+        (lambda: RuntimeError("disk gone"), True),
+        # The pipeline already warned about an oversized file: no second ERROR.
+        (lambda: _host.FileTooLargeError("over knowledge.max_ingest_file_mb"), False),
+    ],
+    ids=["read_error", "oversized"],
+)
+async def test_a_failed_findings_ingest_ends_in_error_and_an_oversized_file_logs_no_error(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, make_exc: Any, logs_error: bool
+) -> None:
+    from kiro_crew.knowledge.store import KnowledgeStore
+
+    from backend.campaign import publication
+
+    uri = str(tmp_path / "findings.md")
+    store = KnowledgeStore(str(tmp_path / "knowledge.db"))
+    try:
+        sid = await asyncio.to_thread(publication._add_source_marked_syncing, store, "f", uri)
+
+        class _Pipeline:
+            async def ingest_file(self, uri: str, *, source_id: str) -> None:
+                raise make_exc()
+
+        with caplog.at_level(logging.ERROR, logger=publication.logger.name):
+            await publication._ingest_findings(_Pipeline(), store, uri, sid, "abcd1234")
+        source = await asyncio.to_thread(store.get_source_by_uri, uri)
+        assert source["sync_status"] == "error"
+        errors = [r for r in caplog.records if r.name == publication.logger.name]
+        assert bool(errors) is logs_error
+    finally:
+        store.close()

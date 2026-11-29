@@ -93,8 +93,8 @@ has an `import kiro_crew` statement; `_host._host_attr` resolves each name
 through `importlib` and answers `None` when it is missing
 (`tests/test_no_host_imports.py`). Services and functions are resolved when an
 operation calls for them; the AutoNudge stop-reason constants, `LLMPool`,
-`ArtifactStore`, `ArtifactNotFoundError`, `ImportChunkBudgetError` and
-`OnLoopDBGuard` are resolved once, when `_host.py` is imported, each with a
+`ArtifactStore`, `ArtifactNotFoundError`, `ImportChunkBudgetError`,
+`FileTooLargeError` and `OnLoopDBGuard` are resolved once, when `_host.py` is imported, each with a
 fallback (`None`, a stand-in class or the host's current literal). When the gateway lacks one, the operation
 that needs it is refused or degraded, never run some other way, and
 `register_routes` reports the reason through `ctx.health`
@@ -109,6 +109,7 @@ that needs it is refused or degraded, never run some other way, and
 | `kiro_crew.knowledge.llm_pool.LLMPool` | `handlers.py:41`, `:1071` | No pool: the grill reports "unavailable" (the page offers manual sub-questions) and the report export renders FINDINGS.md mechanically, both paths the built-in already had. |
 | `kiro_crew.artifacts.{ArtifactStore,ArtifactNotFoundError}` | `campaign/publication.py:31` | `to-artifact` answers 503 and `report-status` answers `{slug: null}`, the built-in's import-failure behaviour. |
 | `kiro_crew.knowledge.ingestion.ImportChunkBudgetError` | `campaign/publication.py:28` | A stand-in that nothing raises. |
+| `kiro_crew.knowledge.ingestion.FileTooLargeError` | `campaign/publication.py` (`_ingest_findings`) | A stand-in that nothing raises, so a failed findings ingest is logged as an error, as before. |
 | `kiro_crew.on_loop_db.OnLoopDBGuard` | `campaign/storage.py:25` | A guard that logs an on-loop open (it cannot raise: it has no strict switch to read). |
 | `kiro_crew.dashboard.handlers.api_models` | (new, `GET /models`) | The picker offers only "Default (inherit)". |
 | `kiro_crew.dashboard.chat_utils_slots.revoke_slot_trust` | `campaign/agent_mode.release_worker_trust`, for the watchdog's disable suspension, 24 h trust expiry and a person's revoke | The trust flag alone is cleared. |

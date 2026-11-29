@@ -32,6 +32,7 @@ from .._host import (
     PENDING_REASON_PROP,
     ArtifactNotFoundError,
     ArtifactStore,
+    FileTooLargeError,
     ImportChunkBudgetError,
 )
 
@@ -581,6 +582,7 @@ async def _ingest_findings(pipeline: Any, store: Any, uri: str, sid: str, cid: s
         # re-read.
         logger.warning("Findings ingestion deferred by import budget for %s: %s", cid, exc)
         await asyncio.to_thread(_mark_pending)
-    except Exception:
-        logger.exception("Research findings ingestion failed for %s", cid)
+    except Exception as exc:
+        if not isinstance(exc, FileTooLargeError):  # the pipeline already warned
+            logger.exception("Research findings ingestion failed for %s", cid)
         await asyncio.to_thread(_mark_error)
