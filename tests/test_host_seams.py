@@ -516,14 +516,21 @@ def test_the_oversized_file_error_is_the_gateways() -> None:
     ids=["read_error", "oversized"],
 )
 async def test_a_failed_findings_ingest_ends_in_error_and_an_oversized_file_logs_no_error(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, make_exc: Any, logs_error: bool
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    make_exc: Any,
+    logs_error: bool,
 ) -> None:
-    from kiro_crew.knowledge.store import KnowledgeStore
+    from kiro_crew.knowledge import store as knowledge_store
 
     from backend.campaign import publication
 
+    # Every store call here runs on a worker thread with its own connection; the
+    # host's test seam lets the teardown close them all.
+    monkeypatch.setattr(knowledge_store, "_ALLOW_CROSS_THREAD_CLOSE_FOR_TESTS", True)
     uri = str(tmp_path / "findings.md")
-    store = KnowledgeStore(str(tmp_path / "knowledge.db"))
+    store = knowledge_store.KnowledgeStore(str(tmp_path / "knowledge.db"))
     try:
         sid = await asyncio.to_thread(store.add_source, "findings", "file", uri)
 
@@ -538,4 +545,4 @@ async def test_a_failed_findings_ingest_ends_in_error_and_an_oversized_file_logs
         errors = [r for r in caplog.records if r.name == publication.logger.name]
         assert bool(errors) is logs_error
     finally:
-        store.close()
+        store._close_all_for_tests()
