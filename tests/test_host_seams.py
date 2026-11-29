@@ -525,7 +525,7 @@ async def test_a_failed_findings_ingest_ends_in_error_and_an_oversized_file_logs
     uri = str(tmp_path / "findings.md")
     store = KnowledgeStore(str(tmp_path / "knowledge.db"))
     try:
-        sid = await asyncio.to_thread(publication._add_source_marked_syncing, store, "f", uri)
+        sid = await asyncio.to_thread(store.add_source, "findings", "file", uri)
 
         class _Pipeline:
             async def ingest_file(self, uri: str, *, source_id: str) -> None:
