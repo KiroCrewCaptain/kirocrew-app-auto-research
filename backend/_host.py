@@ -18,7 +18,7 @@ three kinds of host surface:
    None of that has a public seam, so it is resolved from the running gateway
    here by name through :func:`_host_attr` (``importlib``). Services and
    functions are looked up when an operation calls for them; the AutoNudge
-   stop-reason constants, ``LLMPool``, ``ArtifactStore``, the two exception
+   stop-reason constants, ``LLMPool``, ``ArtifactStore``, the three exception
    types and ``OnLoopDBGuard`` are looked up once, when this module is
    imported, each with a fallback (``None``, a stand-in class or a literal).
    When the gateway does not provide one, the operation that needs it is
@@ -357,6 +357,15 @@ class _NoChunkBudget(Exception):
 
 ImportChunkBudgetError: type[BaseException] = (
     _host_attr("kiro_crew.knowledge.ingestion", "ImportChunkBudgetError") or _NoChunkBudget
+)
+
+
+class _NoFileTooLarge(Exception):
+    """Stand-in that nothing raises, for a gateway whose ingestion has no file size cap."""
+
+
+FileTooLargeError: type[BaseException] = (
+    _host_attr("kiro_crew.knowledge.ingestion", "FileTooLargeError") or _NoFileTooLarge
 )
 
 

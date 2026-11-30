@@ -497,3 +497,52 @@ async def test_an_import_budget_deferral_parks_the_source_pending_with_its_reaso
         assert props[_host.PENDING_REASON_PROP] == _host.PENDING_REASON_IMPORT_BUDGET
     finally:
         store.close()
+
+
+def test_the_oversized_file_error_is_the_gateways() -> None:
+    from kiro_crew.knowledge.ingestion import FileTooLargeError
+
+    assert _host.FileTooLargeError is FileTooLargeError
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("make_exc", "logs_error"),
+    [
+        (lambda: RuntimeError("disk gone"), True),
+        # The pipeline already warned about an oversized file: no second ERROR.
+        (lambda: _host.FileTooLargeError("over knowledge.max_ingest_file_mb"), False),
+    ],
+    ids=["read_error", "oversized"],
+)
+async def test_a_failed_findings_ingest_ends_in_error_and_an_oversized_file_logs_no_error(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    make_exc: Any,
+    logs_error: bool,
+) -> None:
+    from kiro_crew.knowledge import store as knowledge_store
+
+    from backend.campaign import publication
+
+    # Every store call here runs on a worker thread with its own connection; the
+    # host's test seam lets the teardown close them all.
+    monkeypatch.setattr(knowledge_store, "_ALLOW_CROSS_THREAD_CLOSE_FOR_TESTS", True)
+    uri = str(tmp_path / "findings.md")
+    store = knowledge_store.KnowledgeStore(str(tmp_path / "knowledge.db"))
+    try:
+        sid = await asyncio.to_thread(store.add_source, "findings", "file", uri)
+
+        class _Pipeline:
+            async def ingest_file(self, uri: str, *, source_id: str) -> None:
+                raise make_exc()
+
+        with caplog.at_level(logging.ERROR, logger=publication.logger.name):
+            await publication._ingest_findings(_Pipeline(), store, uri, sid, "abcd1234")
+        source = await asyncio.to_thread(store.get_source_by_uri, uri)
+        assert source["sync_status"] == "error"
+        errors = [r for r in caplog.records if r.name == publication.logger.name]
+        assert bool(errors) is logs_error
+    finally:
+        store._close_all_for_tests()
