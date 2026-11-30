@@ -90,7 +90,7 @@
         "first_cycle_in_progress": "第一轮进行中…",
         "focus_on": "聚焦于…",
         "fork_challenge": "分叉并质询",
-        "fork_with_sub_questions_other": "基于 {{count}} 个子问题派生 →",
+        "fork_with_sub_questions_other": "基于 {{count}} 个子问题分叉 →",
         "fork_failed_no_campaign_was_created": "分叉失败：未创建战役。",
         "fork_failed_please_try_again": "分叉失败。请重试。",
         "forked": "已分叉",

@@ -90,7 +90,7 @@
         "first_cycle_in_progress": "첫 사이클이 진행 중입니다…",
         "focus_on": "집중할 부분…",
         "fork_challenge": "포크 후 반론 제기",
-        "fork_with_sub_questions_other": "하위 질문 {{count}}개로 분기 →",
+        "fork_with_sub_questions_other": "하위 질문 {{count}}개로 포크 →",
         "fork_failed_no_campaign_was_created": "포크 실패: 캠페인이 생성되지 않았습니다.",
         "fork_failed_please_try_again": "포크에 실패했습니다. 다시 시도하세요.",
         "forked": "포크됨",

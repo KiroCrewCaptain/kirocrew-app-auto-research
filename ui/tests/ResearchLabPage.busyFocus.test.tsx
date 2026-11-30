@@ -37,9 +37,12 @@ vi.mock('../src/api', () => ({
 import { api } from '../src/api'
 import ResearchLabPage from '../src/ResearchLabPage'
 
+/** Keeps the page's latest stream, so a test can deliver a message on it. */
 class StubEventSource {
+  static last: StubEventSource | null = null
   onmessage: (() => void) | null = null
   onerror: (() => void) | null = null
+  constructor() { StubEventSource.last = this }
   close() {}
 }
 
@@ -91,6 +94,7 @@ async function expectHeldBusy(btn: HTMLElement) {
 beforeEach(() => {
   vi.clearAllMocks()
   sessionStorage.clear()
+  StubEventSource.last = null
   vi.stubGlobal('EventSource', StubEventSource as unknown as typeof EventSource)
   vi.mocked(api.researchCampaigns).mockResolvedValue([])
   vi.mocked(api.researchKnowledgeStatus).mockResolvedValue({ in_library: false })
@@ -214,6 +218,29 @@ describe('Research Lab busy buttons keep focus', () => {
     expect(screen.getByText(L('added_to_knowledge'))).toHaveFocus()
   })
 
+  it('Add to Knowledge leaves focus where the reader moved it while it ran', async () => {
+    const add = pending<{ ok: boolean }>()
+    const exported = pending<{ slug: string }>()
+    vi.mocked(api.researchToKnowledge).mockReturnValue(add.promise)
+    vi.mocked(api.researchToArtifact).mockReturnValue(exported.promise)
+    const user = userEvent.setup()
+    await openDetail(user, DONE)
+    const btn = await screen.findByRole('button', { name: L('add_to_knowledge') })
+    press(btn)
+    await expectHeldBusy(btn)
+    const exportBtn = screen.getByRole('button', { name: L('export_as_artifact') })
+    exportBtn.focus()
+    await act(async () => { add.settle({ ok: true }) })
+    expect(screen.getByText(L('added_to_knowledge'))).toBeInTheDocument()
+    expect(exportBtn).toHaveFocus()
+
+    press(exportBtn)
+    await expectHeldBusy(exportBtn)
+    await act(async () => { exported.settle({ slug: 'report-1' }) })
+    expect(screen.getByRole('link', { name: L('view_report') })).toHaveFocus()
+    expect(screen.getByText(L('added_to_knowledge'))).not.toHaveFocus()
+  })
+
   it('the guidance Add button, then the guidance box takes focus', async () => {
     const add = pending<{ ok: boolean }>()
     vi.mocked(api.researchAddQuestion).mockReturnValue(add.promise)
@@ -229,6 +256,7 @@ describe('Research Lab busy buttons keep focus', () => {
     fireEvent.keyDown(box, { key: 'Enter' })
     expect(api.researchAddQuestion).toHaveBeenCalledTimes(1)
     await act(async () => { add.settle({ ok: true }) })
+    expect(api.researchAddQuestion).toHaveBeenCalledTimes(1)
     expect(box).toHaveFocus()
   })
 
@@ -244,6 +272,7 @@ describe('Research Lab busy buttons keep focus', () => {
     fireEvent.click(btn)
     expect(api.researchNudge).toHaveBeenCalledTimes(1)
     await act(async () => { nudge.settle({ ok: true }) })
+    expect(api.researchNudge).toHaveBeenCalledTimes(1)
     expect(screen.getByRole('heading', { name: WAITING.name })).toHaveFocus()
   })
 
@@ -260,6 +289,7 @@ describe('Research Lab busy buttons keep focus', () => {
     fireEvent.click(btn)
     expect(api.researchNudge).toHaveBeenCalledTimes(1)
     await act(async () => { nudge.settle({ ok: true }) })
+    expect(api.researchNudge).toHaveBeenCalledTimes(1)
     expect(screen.getByRole('heading', { name: RUNNING.name })).toHaveFocus()
   })
 
@@ -280,6 +310,26 @@ describe('Research Lab busy buttons keep focus', () => {
     await act(async () => { start.settle({ ok: true }) })
     await waitFor(() => expect(screen.queryByRole('button', { name: L('start_campaign') })).not.toBeInTheDocument())
     expect(screen.getByRole('heading', { name: READY.name })).toHaveFocus()
+    expect(api.researchAction).toHaveBeenCalledTimes(1)
+  })
+
+  it('Start Campaign that a stream re-read takes away while it runs, then the campaign name takes focus', async () => {
+    const start = pending<{ ok: boolean }>()
+    vi.mocked(api.researchAction).mockReturnValue(start.promise)
+    const user = userEvent.setup()
+    await openDetail(user, READY)
+    const btn = screen.getByRole('button', { name: L('start_campaign') })
+    press(btn)
+    await expectHeldBusy(btn)
+    await waitFor(() => expect(api.researchAction).toHaveBeenCalledTimes(1))
+    const running = { ...READY, status: 'running' }
+    vi.mocked(api.researchCampaign).mockResolvedValue(running)
+    vi.mocked(api.researchCampaigns).mockResolvedValue([running])
+    await act(async () => { StubEventSource.last?.onmessage?.() })
+    await waitFor(() => expect(screen.queryByRole('button', { name: L('start_campaign') })).not.toBeInTheDocument())
+    expect(screen.getByRole('heading', { name: READY.name })).toHaveFocus()
+    await act(async () => { start.settle({ ok: true }) })
+    expect(api.researchAction).toHaveBeenCalledTimes(1)
   })
 
   it('Delete campaign in the confirm dialog, then the list heading takes focus', async () => {
@@ -297,5 +347,6 @@ describe('Research Lab busy buttons keep focus', () => {
     vi.mocked(api.researchCampaigns).mockResolvedValue([])
     await act(async () => { del.settle({ ok: true }) })
     await waitFor(() => expect(screen.getByRole('heading', { name: L('research_lab') })).toHaveFocus())
+    expect(api.researchDelete).toHaveBeenCalledTimes(1)
   })
 })
