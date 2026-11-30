@@ -19,6 +19,7 @@
  * every child, so a language switch repaints the page without a reload.
  */
 
+import { cloneElement, createElement, Fragment, type ReactElement } from 'react'
 import { activeLocale } from '@kirocrew/app-sdk'
 import bn from '../i18n/bn.json'
 import de from '../i18n/de.json'
@@ -116,3 +117,22 @@ export function t(key: string, vars?: Vars): string {
 
 /** The dashboard's name for this helper, so the ported call sites read unchanged. */
 export const i18nT = t
+
+/**
+ * The one shape of the dashboard's `<Trans>` (react-i18next) the ported page
+ * uses: a catalog message whose self-closing tags (`<value/>`) each render the
+ * component of that name. The message is split on its tags before anything is
+ * rendered, so text a component carries is never read as a tag.
+ *
+ * shortcut: self-closing tags only, which is all the catalogs use (the
+ * translation pipeline keeps a message's tags as the English writes them); a
+ * message with paired tags would need react-i18next's parser.
+ */
+export function Trans({ i18nKey, components }: { i18nKey: string; components: Record<string, ReactElement> }) {
+  const parts = t(i18nKey).split(/<(\w+)\s*\/>/)
+  return createElement(
+    Fragment,
+    null,
+    ...parts.map((part, i) => (i % 2 === 0 ? part : own(components, part) ? cloneElement(components[part]) : null)),
+  )
+}
