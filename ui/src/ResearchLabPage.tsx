@@ -27,8 +27,12 @@ interface Validation { can_start: boolean; errors: string[]; warnings: string[];
 /**
  * Hands keyboard focus on when an action's success takes away the button that
  * held it. A button that unmounts, or turns natively disabled, while focused
- * drops focus to <body>. `arm()`, called as the success lands, notes the
- * focused element; the first commit that leaves it removed or disabled moves
+ * drops focus to <body>. `arm()`, called as the press starts the action,
+ * notes the focused element: the pressed button. Arming at press time, not on
+ * success, matters twice: a re-read can take the busy button away before the
+ * request settles, and by the time it settles the reader may have moved focus
+ * somewhere this handoff does not own. The first commit that leaves the noted
+ * element removed or disabled, with focus on <body> or still on it, moves
  * focus to `target`. Focus that moves off the element while it is still in
  * place disarms the handoff instead.
  */
@@ -462,15 +466,13 @@ function ForkFlow({ parentId, onCancel, onDone }: { parentId: string; onCancel: 
 
   const startChallenge = async () => {
     if (grilling) return
+    challengeHandoff.arm()
     setGrilling(true)
     setError(null)
     try { sessionStorage.setItem(FORK_PENDING_KEY(parentId), '1') } catch { /* ignore */ }
     try {
       const r = await api.researchGrillExpand({ question, tree: [], node_id: null, mode: 'challenge', campaign_id: parentId })
-      if (r?.nodes?.length) {
-        challengeHandoff.arm()
-        dispatchTree({ type: 'addChildren', nodes: r.nodes })
-      }
+      if (r?.nodes?.length) dispatchTree({ type: 'addChildren', nodes: r.nodes })
     } catch { setError(i18nT('apps.autoResearch.researchLabPage.could_not_generate_challenges_please_try_again')) }
     finally {
       setGrilling(false)
@@ -570,14 +572,12 @@ function ExportArtifactButton({ id }: { id: string }) {
   const slug = localSlug ?? rstatus?.slug ?? null
   const go = async () => {
     if (loading) return
+    if (!slug) handoff.arm()
     setLoading(true)
     setError('')
     try {
       const r = await api.researchToArtifact(id)
-      if (r?.slug) {
-        if (!slug) handoff.arm()
-        setLocalSlug(r.slug)
-      }
+      if (r?.slug) setLocalSlug(r.slug)
       qc.invalidateQueries({ queryKey: ['research-report-status', id] })
     } catch { setError(i18nT('apps.autoResearch.researchLabPage.failed_to_export_as_artifact')) }
     finally { setLoading(false) }
@@ -613,16 +613,16 @@ function AddToKnowledgeButton({ id }: { id: string }) {
   const handoff = useFocusHandoff<HTMLSpanElement>()
   const go = async () => {
     if (status === 'loading') return
+    handoff.arm()
     setStatus('loading')
     setError('')
     try {
       await api.researchToKnowledge(id)
-      handoff.arm()
       setStatus('done')
       qc.invalidateQueries({ queryKey: ['research-knowledge-status', id] })
     } catch (e: unknown) {
       const err = e as { status?: number; message?: string } | null
-      if (err?.status === 409) { handoff.arm(); setStatus('exists') }
+      if (err?.status === 409) setStatus('exists')
       else { setStatus('idle'); setError(err?.message || i18nT('apps.autoResearch.researchLabPage.failed_to_add_to_knowledge_library')) }
     }
   }
@@ -684,9 +684,9 @@ function SubQuestionAdder({ id, campaign }: { id: string; campaign: Campaign }) 
   const qc = useQueryClient()
   // Add disables once its box empties, so focus goes back to the box.
   const handoff = useFocusHandoff<HTMLTextAreaElement>()
-  const addMut = useMutation({ mutationFn: (t: string) => api.researchAddQuestion(id, t), onSuccess: () => { handoff.arm(); setText(''); qc.invalidateQueries({ queryKey: ['research-campaign', id] }) } })
+  const addMut = useMutation({ mutationFn: (t: string) => api.researchAddQuestion(id, t), onSuccess: () => { setText(''); qc.invalidateQueries({ queryKey: ['research-campaign', id] }) } })
   // Add and Enter in the box send the same request, so both refuse it while one is out.
-  const add = () => { if (text.trim() && !addMut.isPending) addMut.mutate(text.trim()) }
+  const add = () => { if (text.trim() && !addMut.isPending) { handoff.arm(); addMut.mutate(text.trim()) } }
   const subs: Array<{ text: string; origin?: string; status?: string }> = (() => { try { return JSON.parse(campaign.sub_questions || '[]') } catch { return [] } })()
   // Only useful while the campaign is active (you can add guidance). On a
   // completed/stopped campaign the read-only list is redundant with the report.
@@ -770,10 +770,11 @@ function CampaignDetail({ id, onBack, onFork, onOpen, anotherActive }: { id: str
       }
       return api.researchAction(id, action)
     },
-    onSuccess: () => handoff.arm(),
     onSettled: () => Promise.all([qc.invalidateQueries({ queryKey: ['research-campaign', id] }), qc.invalidateQueries({ queryKey: ['research-campaigns'] })]),
   })
-  const nudgeMut = useMutation({ mutationFn: (text: string) => api.researchNudge(id, text), onSuccess: () => { handoff.arm(); setShowNudge(false); setNudgeText(''); setAnswerText(''); qc.invalidateQueries({ queryKey: ['research-campaign', id] }) } })
+  const nudgeMut = useMutation({ mutationFn: (text: string) => api.researchNudge(id, text), onSuccess: () => { setShowNudge(false); setNudgeText(''); setAnswerText(''); qc.invalidateQueries({ queryKey: ['research-campaign', id] }) } })
+  const runAction = (action: string) => { handoff.arm(); actionMut.mutate(action) }
+  const sendNudge = (text: string) => { if (!nudgeMut.isPending) { handoff.arm(); nudgeMut.mutate(text) } }
   const deleteMut = useMutation({ mutationFn: () => api.researchDelete(id), onSuccess: () => { setConfirmDelete(false); qc.invalidateQueries({ queryKey: ['research-campaigns'] }); onBack() } })
 
   if (!campaign) return <div className="text-sm text-muted">{i18nT('apps.autoResearch.researchLabPage.loading')}</div>
@@ -817,15 +818,15 @@ function CampaignDetail({ id, onBack, onFork, onOpen, anotherActive }: { id: str
     <div className="flex items-center justify-between mb-4">
       <div className="text-sm text-muted flex flex-wrap gap-x-3"><span>{i18nT('apps.autoResearch.researchLabPage.cycle')} {campaign.total_cycles}/{campaign.max_cycles} · {i18nT('apps.autoResearch.researchLabPage.findings_tally', { count: findings.filter(f => f.new_findings_count > 0).length })}</span><ModelLine c={campaign} /></div>
       {isActive && <div className="flex gap-2">
-        {campaign.status === 'running' && <button className="text-xs px-2 py-1 rounded bg-bg-elevated" onClick={() => actionMut.mutate('pause')}><Pause size={12} className="inline" /> {i18nT('apps.autoResearch.researchLabPage.pause')}</button>}
-        {campaign.status !== 'running' && <button className="text-xs px-2 py-1 rounded bg-bg-elevated" onClick={() => actionMut.mutate('resume')}><Play size={12} className="inline" /> {i18nT('apps.autoResearch.researchLabPage.resume')}</button>}
-        <button className="text-xs px-2 py-1 rounded bg-bg-elevated" onClick={() => actionMut.mutate('stop')}><Square size={12} className="inline" /> {i18nT('apps.autoResearch.researchLabPage.stop')}</button>
+        {campaign.status === 'running' && <button className="text-xs px-2 py-1 rounded bg-bg-elevated" onClick={() => runAction('pause')}><Pause size={12} className="inline" /> {i18nT('apps.autoResearch.researchLabPage.pause')}</button>}
+        {campaign.status !== 'running' && <button className="text-xs px-2 py-1 rounded bg-bg-elevated" onClick={() => runAction('resume')}><Play size={12} className="inline" /> {i18nT('apps.autoResearch.researchLabPage.resume')}</button>}
+        <button className="text-xs px-2 py-1 rounded bg-bg-elevated" onClick={() => runAction('stop')}><Square size={12} className="inline" /> {i18nT('apps.autoResearch.researchLabPage.stop')}</button>
         <button className="text-xs px-2 py-1 rounded bg-bg-elevated" onClick={() => setShowNudge(true)}><MessageCircle size={12} className="inline" /> {i18nT('apps.autoResearch.researchLabPage.nudge')}</button>
       </div>}
       {/* A ready campaign was created but never started (created through the API,
           or a create/fork whose start failed); the backend accepts only start from
           ready. Blocked while another campaign is active, like New campaign. */}
-      {campaign.status === 'ready' && <Btn primary disabled={!actionMut.isPending && anotherActive} busy={actionMut.isPending} aria-describedby={anotherActive ? startBlockedId : undefined} onClick={() => actionMut.mutate('start')}><Play size={13} className="lucide-inline" /> {actionMut.isPending ? i18nT('apps.autoResearch.researchLabPage.starting') : i18nT('apps.autoResearch.researchLabPage.start_campaign')}</Btn>}
+      {campaign.status === 'ready' && <Btn primary disabled={!actionMut.isPending && anotherActive} busy={actionMut.isPending} aria-describedby={anotherActive ? startBlockedId : undefined} onClick={() => runAction('start')}><Play size={13} className="lucide-inline" /> {actionMut.isPending ? i18nT('apps.autoResearch.researchLabPage.starting') : i18nT('apps.autoResearch.researchLabPage.start_campaign')}</Btn>}
     </div>
     {campaign.status === 'ready' && anotherActive && <div id={startBlockedId} className="text-[13px] text-muted mb-4 flex items-center gap-1"><Lock size={13} className="lucide-inline shrink-0" /> {i18nT('apps.autoResearch.researchLabPage.one_campaign_at_a_time_research_benefits_from_fo')}</div>}
     {/* Start / pause / resume / stop act on the persisted campaign; nothing on
@@ -837,8 +838,8 @@ function CampaignDetail({ id, onBack, onFork, onOpen, anotherActive }: { id: str
       <div className="text-xs mt-1">{i18nT('apps.autoResearch.researchLabPage.no_new_findings_in_the_last_5_cycles')}</div>
       <div className="flex gap-2 mt-2">
         <button className="text-xs px-2 py-1 rounded bg-accent text-accent-fg" onClick={() => setShowNudge(true)}>{i18nT('apps.autoResearch.researchLabPage.give_direction')}</button>
-        <button className="text-xs px-2 py-1 rounded bg-bg-elevated" onClick={() => actionMut.mutate('stop')}>{i18nT('apps.autoResearch.researchLabPage.stop')}</button>
-        <button className="text-xs px-2 py-1 rounded bg-bg-elevated" onClick={() => actionMut.mutate('resume')}>{i18nT('apps.autoResearch.researchLabPage.continue')}</button>
+        <button className="text-xs px-2 py-1 rounded bg-bg-elevated" onClick={() => runAction('stop')}>{i18nT('apps.autoResearch.researchLabPage.stop')}</button>
+        <button className="text-xs px-2 py-1 rounded bg-bg-elevated" onClick={() => runAction('resume')}>{i18nT('apps.autoResearch.researchLabPage.continue')}</button>
       </div>
     </div>}
     {campaign.status === 'needs_input' && <div className="p-3 rounded-md mb-4 border bg-bg-elevated" style={{ borderColor: 'color-mix(in srgb, var(--info) 45%, transparent)' }}>
@@ -846,7 +847,7 @@ function CampaignDetail({ id, onBack, onFork, onOpen, anotherActive }: { id: str
       <div className="text-sm mt-1">{campaign.pending_question || i18nT('apps.autoResearch.researchLabPage.the_agent_is_waiting_for_your_direction')}</div>
       <textarea aria-label={i18nT('apps.autoResearch.researchLabPage.your_answer')} className="w-full p-2 mt-2 rounded text-sm bg-bg border border-border resize-y" rows={2} value={answerText} onChange={e => setAnswerText(e.target.value)} placeholder={i18nT('apps.autoResearch.researchLabPage.your_answer_2')} />
       <div className="flex gap-2 mt-2 justify-end">
-        <button className="text-xs px-2 py-1 rounded bg-accent text-accent-fg disabled:opacity-50 aria-disabled:opacity-50" onClick={() => { if (!nudgeMut.isPending) nudgeMut.mutate(answerText) }} disabled={!nudgeMut.isPending && !answerText} aria-disabled={nudgeMut.isPending || undefined} aria-busy={nudgeMut.isPending || undefined}>{nudgeMut.isPending ? i18nT('apps.autoResearch.researchLabPage.sending') : i18nT('apps.autoResearch.researchLabPage.answer_resume')}</button>
+        <button className="text-xs px-2 py-1 rounded bg-accent text-accent-fg disabled:opacity-50 aria-disabled:opacity-50" onClick={() => sendNudge(answerText)} disabled={!nudgeMut.isPending && !answerText} aria-disabled={nudgeMut.isPending || undefined} aria-busy={nudgeMut.isPending || undefined}>{nudgeMut.isPending ? i18nT('apps.autoResearch.researchLabPage.sending') : i18nT('apps.autoResearch.researchLabPage.answer_resume')}</button>
       </div>
       {/* No hand-off: the answer textarea above is unsaved. */}
       {nudgeMut.isError && <ErrorNotice message={errMsg(nudgeMut.error)} className="mt-2" />}
@@ -860,7 +861,7 @@ function CampaignDetail({ id, onBack, onFork, onOpen, anotherActive }: { id: str
         askAgent
         className="w-full"
       />
-      <button className="text-xs px-2 py-1 rounded bg-accent text-accent-fg" onClick={() => actionMut.mutate('resume')}><Play size={12} className="inline" /> {i18nT('apps.autoResearch.researchLabPage.resume')}</button>
+      <button className="text-xs px-2 py-1 rounded bg-accent text-accent-fg" onClick={() => runAction('resume')}><Play size={12} className="inline" /> {i18nT('apps.autoResearch.researchLabPage.resume')}</button>
     </div>}
     {(campaign.status === 'complete' || campaign.status === 'stopped') && !isActive && (
       <div className="p-3 rounded-md mb-4 border border-accent bg-accent/5">
@@ -881,7 +882,7 @@ function CampaignDetail({ id, onBack, onFork, onOpen, anotherActive }: { id: str
       <textarea aria-label={i18nT('apps.autoResearch.researchLabPage.nudge_direction_2')} className="w-full p-2 rounded text-sm bg-bg border border-border resize-y" rows={3} value={nudgeText} onChange={e => setNudgeText(e.target.value)} placeholder={i18nT('apps.autoResearch.researchLabPage.focus_on')} />
       <div className="flex gap-2 mt-2 justify-end">
         <button className="text-xs text-muted" onClick={() => setShowNudge(false)}>{i18nT('apps.autoResearch.researchLabPage.cancel')}</button>
-        <button className="text-xs px-2 py-1 rounded bg-accent text-accent-fg disabled:opacity-50 aria-disabled:opacity-50" onClick={() => { if (!nudgeMut.isPending) nudgeMut.mutate(nudgeText) }} disabled={!nudgeMut.isPending && !nudgeText} aria-disabled={nudgeMut.isPending || undefined} aria-busy={nudgeMut.isPending || undefined}>{nudgeMut.isPending ? i18nT('apps.autoResearch.researchLabPage.sending') : i18nT('apps.autoResearch.researchLabPage.send')}</button>
+        <button className="text-xs px-2 py-1 rounded bg-accent text-accent-fg disabled:opacity-50 aria-disabled:opacity-50" onClick={() => sendNudge(nudgeText)} disabled={!nudgeMut.isPending && !nudgeText} aria-disabled={nudgeMut.isPending || undefined} aria-busy={nudgeMut.isPending || undefined}>{nudgeMut.isPending ? i18nT('apps.autoResearch.researchLabPage.sending') : i18nT('apps.autoResearch.researchLabPage.send')}</button>
       </div>
       {/* No hand-off: the nudge textarea above is unsaved. */}
       {nudgeMut.isError && <ErrorNotice message={errMsg(nudgeMut.error)} className="mt-2" />}
