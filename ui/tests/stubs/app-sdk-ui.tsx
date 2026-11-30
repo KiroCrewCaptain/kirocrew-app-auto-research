@@ -16,11 +16,22 @@ import type { SelectProps } from '@kirocrew/app-sdk/ui'
 
 type Loose = { className?: string; children?: ReactNode; [prop: string]: unknown }
 
+// `busy` as the host's Btn has it: focusable, announced unavailable, presses refused.
 export const Btn = forwardRef<
   HTMLButtonElement,
-  ButtonHTMLAttributes<HTMLButtonElement> & { danger?: boolean; primary?: boolean }
->(function Btn({ danger: _danger, primary: _primary, type = 'button', ...rest }, ref) {
-  return <button ref={ref} type={type} {...rest} />
+  ButtonHTMLAttributes<HTMLButtonElement> & { danger?: boolean; primary?: boolean; busy?: boolean }
+>(function Btn({ danger: _danger, primary: _primary, busy, onClick, type = 'button', ...rest }, ref) {
+  return (
+    <button
+      ref={ref}
+      type={type}
+      aria-disabled={busy || undefined}
+      aria-busy={busy || undefined}
+      data-busy={busy || undefined}
+      onClick={e => { if (busy) { e.preventDefault(); return } onClick?.(e) }}
+      {...rest}
+    />
+  )
 })
 
 export const SendBtn = forwardRef<HTMLButtonElement, ButtonHTMLAttributes<HTMLButtonElement>>(

@@ -256,6 +256,7 @@ has no streaming call). Strings are `t()` over `ui/i18n/<locale>.json` for all
 | `hooks/useAvailableModels` | `ui/src/models.ts`, over the app's `GET /models` (gap 4) |
 | `utils/clipboard.copyToClipboard` | `ui/src/clipboard.ts`: the async clipboard API, else `execCommand('copy')`; it drops the dashboard's embedded-pane relay |
 | `i18n/t.i18nT` with keys in the dashboard's catalogs | `ui/src/i18n.ts` over the app's own catalogs |
+| `react-i18next` `Trans` (the grill tree's recommendation line) | `Trans` in `ui/src/i18n.ts`, for the one shape the page uses: each self-closing tag (`<value/>`) in the message renders the component of that name |
 
 ## Tests
 
@@ -273,7 +274,7 @@ has no streaming call). Strings are `t()` over `ui/i18n/<locale>.json` for all
 | (none) | `tests/test_host_seams.py`, `tests/test_no_host_imports.py`, `tests/test_manifest_contract.py` | Every fail-closed path above, the capability report, the lifecycle switch, the trust revocation, the stopped-loop seam registration, the pending reason, the shutdown suspension, `GET /models`; only the two shims reach `kiro_crew`, through `importlib`; manifest parity, the bundle's imports, the hooks loading through the gateway's module loader, no hardcoded model id, an adoptable tree. |
 | `website/src/apps/auto-research/*.test.tsx`, `website/src/test/ResearchLabPage*.test.tsx` | `ui/tests/` | Run by vitest with stand-ins for the host SDK (`ui/tests/stubs/`), no Redux store or router. The select cases drive the host `Select` stand-in (a native `<select>`) instead of the dashboard's Radix picker. |
 | `website/src/test/grillTreeModelCov80.test.ts` | `ui/tests/grillTreeModel.test.ts` | The 19 reducer and selector cases, unchanged but for the import path (`ui/src/grillTreeModel.ts` is byte-identical to the built-in's). |
-| `website/src/apps/auto-research/{GrillTree.ariaExpanded,GrillTree.expandFocus,ResearchLabPage.reportToggle}.test.tsx`, `stateLabelKeys.test.ts` | `ui/tests/`, same names | Import paths; the label-key check reads this app's catalogs. The interface-language cases of `ResearchLabPageCoverage.test.tsx` switch the stand-in SDK's locale (`stubLocale`) instead of `i18next`. |
+| `website/src/apps/auto-research/{GrillTree.ariaExpanded,GrillTree.expandFocus,GrillTree.clarifierLines,ResearchLabPage.reportToggle,ResearchLabPage.busyFocus}.test.tsx`, `stateLabelKeys.test.ts` | `ui/tests/`, same names | Import paths; the label-key check reads this app's catalogs. The interface-language cases of `ResearchLabPageCoverage.test.tsx` switch the stand-in SDK's locale (`stubLocale`) instead of `i18next`, and the reordered-translation case of `GrillTree.clarifierLines` reads a stand-in `de` catalog. |
 | (none) | `ui/tests/externalSeams.test.tsx` | Catalog coverage (a plural key carries the forms its locale names, so key sets are compared with the form stripped) and fallback, the scoped transport and its error mapping, the model list, the stream path, the clipboard fallback, the older-host `Select`. |
 
 Core tests that use `auto-research` only as a sample app name or slot key

@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from 'react'
 import { ChevronDown, ChevronRight, Check, Circle, Search, Plus, Trash2, HelpCircle, Loader2, ThumbsUp } from 'lucide-react'
 import { GrillNode, GrillAction, nodeDepth } from './grillTreeModel'
 
-import { i18nT } from './i18n'
+import { i18nT, Trans } from './i18n'
 import { useImeGuard } from '@kirocrew/app-sdk'
 const MAX_DEPTH = 4        // mirrors backend _MAX_GRILL_DEPTH
 const SOFT_LIMIT = 25      // soft "tree getting large" advisory (no hard cap)
@@ -128,10 +128,10 @@ export default function GrillTree({ tree, dispatch, onExpand }: Props) {
 
         {node.kind === 'clarifier' && (
           <div className="ml-[34px] mt-1 text-xs text-muted flex items-center gap-2 flex-wrap">
-            {node.recommended && <span>{i18nT('apps.autoResearch.grillTree.rec')} <em className="text-text">{node.recommended}</em></span>}
+            {node.recommended && <span><Trans i18nKey="apps.autoResearch.grillTree.recommended_value" components={{ value: <em className="text-text">{node.recommended}</em> }} /></span>}
             {node.status === 'answered' ? (
               <>
-                <span className="text-text">{i18nT('apps.autoResearch.grillTree.answered')} {node.answer}</span>
+                <span className="text-text">{i18nT('apps.autoResearch.grillTree.answered_value', { answer: node.answer })}</span>
                 {/* `aria-disabled` while expanding, not `disabled`: the press
                     that started it holds focus here, and a disabled button
                     would drop it to <body>. At max depth it stays disabled. */}

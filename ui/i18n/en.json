@@ -4,7 +4,7 @@
       "grillTree": {
         "accept": "accept",
         "answer": "answer…",
-        "answered": "answered:",
+        "answered_value": "answered: {{answer}}",
         "clarifier_answer": "Clarifier answer",
         "collapse": "Collapse",
         "excluded": "Excluded",
@@ -15,7 +15,7 @@
         "max_depth_add_research_manually_or_prune": "max depth — add research manually or prune",
         "no_suggestions_add_manually_or_retry": "no suggestions — add manually or retry",
         "prune": "Prune",
-        "rec": "rec:",
+        "recommended_value": "rec: <value/>",
         "research_question": "Research question",
         "tree_is_getting_large_consider_pruning_branches": "Tree is getting large — consider pruning branches you won't pursue."
       },
@@ -90,6 +90,8 @@
         "first_cycle_in_progress": "First cycle in progress...",
         "focus_on": "Focus on...",
         "fork_challenge": "Fork & Challenge",
+        "fork_with_sub_questions_one": "Fork with {{count}} sub-question →",
+        "fork_with_sub_questions_other": "Fork with {{count}} sub-questions →",
         "fork_failed_no_campaign_was_created": "Fork failed: no campaign was created.",
         "fork_failed_please_try_again": "Fork failed. Please try again.",
         "forked": "Forked",
