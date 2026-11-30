@@ -119,6 +119,7 @@ describe('Research Lab busy buttons keep focus', () => {
     fireEvent.click(btn)
     expect(api.researchGrillExpand).toHaveBeenCalledTimes(1)
     await act(async () => { grill.settle({ nodes: [] }) })
+    expect(api.researchGrillExpand).toHaveBeenCalledTimes(1)
     expect(btn).not.toHaveAttribute('aria-disabled')
     expect(btn).toHaveFocus()
   })
@@ -142,6 +143,7 @@ describe('Research Lab busy buttons keep focus', () => {
     expect(api.researchCreate).toHaveBeenCalledTimes(1)
     await act(async () => { create.settle({ id: 'eeee5555' }) })
     await waitFor(() => expect(screen.getByRole('heading', { name: L('research_lab') })).toHaveFocus())
+    expect(api.researchCreate).toHaveBeenCalledTimes(1)
   })
 
   it('Challenge Findings, then the challenge hint takes focus', async () => {
@@ -156,6 +158,7 @@ describe('Research Lab busy buttons keep focus', () => {
     fireEvent.click(btn)
     expect(api.researchGrillExpand).toHaveBeenCalledTimes(1)
     await act(async () => { grill.settle({ nodes: [researchNode('r1', 'What contradicts the finding?')] }) })
+    expect(api.researchGrillExpand).toHaveBeenCalledTimes(1)
     expect(screen.getByText(L('answer_challenges_to_refine_or_just_pick_sub_que'))).toHaveFocus()
   })
 
@@ -178,6 +181,7 @@ describe('Research Lab busy buttons keep focus', () => {
     expect(vi.mocked(api.researchAction).mock.calls.filter(c => c[1] === 'fork')).toHaveLength(1)
     await act(async () => { fork.settle({ id: 'ffff6666' }) })
     await waitFor(() => expect(screen.getByRole('heading', { name: L('research_lab') })).toHaveFocus())
+    expect(vi.mocked(api.researchAction).mock.calls.filter(c => c[1] === 'fork')).toHaveLength(1)
   })
 
   it('Export as Artifact, then the report link takes focus; Regenerate keeps it', async () => {
@@ -192,6 +196,7 @@ describe('Research Lab busy buttons keep focus', () => {
     fireEvent.click(btn)
     expect(api.researchToArtifact).toHaveBeenCalledTimes(1)
     await act(async () => { first.settle({ slug: 'report-1' }) })
+    expect(api.researchToArtifact).toHaveBeenCalledTimes(1)
     expect(screen.getByRole('link', { name: L('view_report') })).toHaveFocus()
 
     const regen = screen.getByRole('button', { name: L('regenerate') })
@@ -200,6 +205,7 @@ describe('Research Lab busy buttons keep focus', () => {
     fireEvent.click(regen)
     expect(api.researchToArtifact).toHaveBeenCalledTimes(2)
     await act(async () => { again.settle({ slug: 'report-1' }) })
+    expect(api.researchToArtifact).toHaveBeenCalledTimes(2)
     expect(regen).not.toHaveAttribute('aria-disabled')
     expect(regen).toHaveFocus()
   })
@@ -215,6 +221,7 @@ describe('Research Lab busy buttons keep focus', () => {
     fireEvent.click(btn)
     expect(api.researchToKnowledge).toHaveBeenCalledTimes(1)
     await act(async () => { add.settle({ ok: true }) })
+    expect(api.researchToKnowledge).toHaveBeenCalledTimes(1)
     expect(screen.getByText(L('added_to_knowledge'))).toHaveFocus()
   })
 
@@ -252,6 +259,7 @@ describe('Research Lab busy buttons keep focus', () => {
     const btn = screen.getByRole('button', { name: L('add') })
     press(btn)
     await expectHeldBusy(btn)
+    expect(btn).toHaveAccessibleName(L('add'))
     fireEvent.click(btn)
     fireEvent.keyDown(box, { key: 'Enter' })
     expect(api.researchAddQuestion).toHaveBeenCalledTimes(1)

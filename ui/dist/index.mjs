@@ -1977,6 +1977,7 @@ function SubQuestionAdder({ id, campaign }) {
 							disabled: !addMut.isPending && !text.trim(),
 							"aria-disabled": addMut.isPending || void 0,
 							"aria-busy": addMut.isPending || void 0,
+							"aria-label": addMut.isPending ? i18nT("apps.autoResearch.researchLabPage.add") : void 0,
 							onClick: add,
 							children: addMut.isPending ? "…" : i18nT("apps.autoResearch.researchLabPage.add")
 						})]

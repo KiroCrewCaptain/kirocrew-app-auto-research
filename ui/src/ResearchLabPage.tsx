@@ -705,7 +705,8 @@ function SubQuestionAdder({ id, campaign }: { id: string; campaign: Campaign }) 
       {ACTIVE_STATUSES.includes(campaign.status) && <div className="mt-2">
         <div className="flex items-center gap-2">
           <GrowTextarea textareaRef={handoff.target} ariaLabel={i18nT('apps.autoResearch.researchLabPage.add_guidance_or_a_sub_question')} className="flex-1 text-xs p-1.5 rounded bg-bg border border-border" placeholder={i18nT('apps.autoResearch.researchLabPage.add_guidance_or_a_sub_question_enter_shift_enter')} value={text} onChange={setText} onSubmit={add} />
-          <button className="text-xs px-2 py-1 rounded bg-accent text-accent-fg disabled:opacity-50 aria-disabled:opacity-50" disabled={!addMut.isPending && !text.trim()} aria-disabled={addMut.isPending || undefined} aria-busy={addMut.isPending || undefined} onClick={add}>{addMut.isPending ? '…' : i18nT('apps.autoResearch.researchLabPage.add')}</button>
+          {/* While busy the button shows only "…", so it keeps its name for a screen reader. */}
+          <button className="text-xs px-2 py-1 rounded bg-accent text-accent-fg disabled:opacity-50 aria-disabled:opacity-50" disabled={!addMut.isPending && !text.trim()} aria-disabled={addMut.isPending || undefined} aria-busy={addMut.isPending || undefined} aria-label={addMut.isPending ? i18nT('apps.autoResearch.researchLabPage.add') : undefined} onClick={add}>{addMut.isPending ? '…' : i18nT('apps.autoResearch.researchLabPage.add')}</button>
         </div>
         <div className="text-[10px] text-muted mt-1">{i18nT('apps.autoResearch.researchLabPage.free_form_a_sub_question_or_an_instruction_the_a')}</div>
         {/* No hand-off: the guidance text above stays in the box on failure so it
@@ -918,6 +919,9 @@ export default function ResearchLabPage() {
   const active = campaigns.find((c: Campaign) => ACTIVE_STATUSES.includes(c.status))
   // Every way back to the list (Start campaign, Fork, a deleted campaign,
   // Back, Cancel) unmounts the button pressed; the list heading takes focus.
+  // This handoff arms as the view switches, which for Start campaign, Fork
+  // and Delete is once their request succeeds: the whole view goes at once,
+  // so wherever focus sat inside it, the heading takes it.
   const handoff = useFocusHandoff<HTMLHeadingElement>()
   const toList = () => { handoff.arm(); setView('list') }
   const backToList = () => { qc.invalidateQueries({ queryKey: ['research-campaigns'] }); toList() }
