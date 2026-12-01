@@ -35,8 +35,11 @@
   "heroImageDetailDark": "assets/hero-detail-dark.png",
   "permissions": {
     "api": [
-      "/api/apps/auto-research"
-    ]
+      "/api/apps/auto-research",
+      "=/api/knowledge/ingest",
+      "=/api/artifacts"
+    ],
+    "agentTurns": true
   },
   "backend": {
     "hooks": {

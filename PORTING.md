@@ -184,11 +184,20 @@ module loader and checks it).
    would replace `slot._trust` and the 24 h cap, and `ctx.turns` (KiroCrew
    #32659) runs agent turns on app-owned sessions. Each is granted only by a
    manifest permission (`permissions.workerAutoApprove`,
-   `permissions.agentTurns`) the built-in's `app.json` does not declare, and an
-   adopted manifest may not declare more than the built-in's. Using either
-   needs Kiro Crew to declare it on the built-in first, in a release before
-   the pin; `ctx.turns` also has no AutoNudge loop, so it does not replace the
-   worker loop by itself.
+   `permissions.agentTurns`), and an adopted manifest may not declare more
+   than the built-in's. Using either needs Kiro Crew to declare it on the
+   built-in first, in a release before the pin; `ctx.turns` also has no
+   AutoNudge loop, so it does not replace the worker loop by itself.
+   The built-in now declares `permissions.agentTurns` and two host routes,
+   and this manifest declares the same: `=/api/knowledge/ingest` (the
+   Knowledge Library upload) and `=/api/artifacts` (the artifact create, whose
+   `source_path` dedup saves a new version of the same report and whose list
+   filter finds it again). Once a Kiro Crew release carries that, the grill
+   and the report draft can move from `LLMPool` to `ctx.turns.run_oneshot`,
+   and the two exports from the store objects to those routes through
+   `ctx.app_token()`; the code here still uses the private objects until that
+   change. The workflow routes refuse every app-owned caller, so
+   workflow-mode campaigns keep `state.workflow_service`.
 6. **File helper drift.** `backend/_fs.py` uses the gateway's
    `owner_only_files`, `atomic_write.read_json_or` and `sqlite_wal.enable_wal`
    when present. Its fallbacks keep `0700` directories and `0600` files from
