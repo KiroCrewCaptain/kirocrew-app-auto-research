@@ -199,7 +199,7 @@ module loader and checks it).
    research script is `workflows/research.py`, declared in
    `permissions.workflows` (the built-in declares the same id), and
    `campaign/workflow_mode.py` starts, reads and cancels its run through
-   `ctx.workflows` (App Kit level 34, KiroCrew #26967), which runs it as this
+   `ctx.workflows` (App Kit level 35, KiroCrew #26967), which runs it as this
    app and answers only for the runs it started. The workflow routes still
    refuse every app-owned caller. A host without the seam fails a workflow-mode
    start with a reason and reports it in health; a run an older copy of the app

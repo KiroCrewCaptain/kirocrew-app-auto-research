@@ -15,7 +15,7 @@ three kinds of host surface:
 2. **Gateway services with no App Kit seam yet.** A campaign drives worker chat
    slots through the host's autonudge loops, ingests its report into the
    Knowledge Library and publishes an artifact. (Its Dynamic Workflow runs go
-   through ``ctx.workflows``, App Kit level 34: see :func:`workflows`.)
+   through ``ctx.workflows``, App Kit level 35: see :func:`workflows`.)
    None of that has a public seam, so it is resolved from the running gateway
    here by name through :func:`_host_attr` (``importlib``). Services and
    functions are looked up when an operation calls for them; the AutoNudge
@@ -132,7 +132,7 @@ def bound() -> Any | None:
 
 
 def workflows() -> Any | None:
-    """The bound context's ``ctx.workflows`` (App Kit level 34), or ``None``.
+    """The bound context's ``ctx.workflows`` (App Kit level 35), or ``None``.
 
     The gateway runs the workflows this app ships and declares
     (``permissions.workflows``) as the app, and answers only for the runs it
@@ -470,7 +470,7 @@ def capability_issues(ctx: Any) -> list[str]:
     if getattr(ctx, "workflows", None) is None:
         issues.append(
             "workflow-mode campaigns cannot start: this Kiro Crew does not run an app's own "
-            "workflows (no ctx.workflows, App Kit level 34)"
+            "workflows (no ctx.workflows, App Kit level 35)"
         )
     for issue, names in _CAPABILITIES:
         if any(_host_attr(module, name) is None for module, name in names):

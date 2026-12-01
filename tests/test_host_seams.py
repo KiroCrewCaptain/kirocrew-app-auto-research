@@ -68,7 +68,7 @@ class TestCapabilityReport:
         bound_ctx.http_app = web.Application()
         assert _host.capability_issues(bound_ctx) == [
             "workflow-mode campaigns cannot start: this Kiro Crew does not run an app's own "
-            "workflows (no ctx.workflows, App Kit level 34)"
+            "workflows (no ctx.workflows, App Kit level 35)"
         ]
 
     def test_each_missing_seam_is_named_with_its_consequence(

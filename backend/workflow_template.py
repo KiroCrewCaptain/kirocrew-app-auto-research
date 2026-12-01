@@ -23,7 +23,7 @@ from typing import Any
 
 #: The workflow this app ships and declares in ``permissions.workflows``: the
 #: script ``workflows/research.py`` beside ``app.json``, which the gateway reads
-#: from the app's own tree and runs through ``ctx.workflows`` (App Kit level 34).
+#: from the app's own tree and runs through ``ctx.workflows`` (App Kit level 35).
 RESEARCH_WORKFLOW_ID = "research"
 
 #: The script's text, read from the same file the gateway runs, so the tests that
