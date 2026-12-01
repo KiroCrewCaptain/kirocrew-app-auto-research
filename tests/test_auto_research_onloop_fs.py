@@ -45,6 +45,7 @@ from aiohttp.test_utils import make_mocked_request
 from backend import handlers as h
 from backend.campaign import publication
 from backend.campaign import workflow_mode as wm
+from workflow_seam_helpers import bind_workflows
 
 BASE = "/api/apps/auto-research"
 
@@ -447,7 +448,9 @@ class TestWorkflowRunFileOffLoop:
 
     @staticmethod
     def _state(**svc: Any) -> MagicMock:
-        return MagicMock(workflow_service=MagicMock(**svc))
+        """Bind a ``ctx.workflows`` over *svc*; the returned state carries no service."""
+        bind_workflows(**svc)
+        return MagicMock()
 
     @pytest.mark.asyncio
     async def test_poll_reads_the_run_file_off_the_event_loop(

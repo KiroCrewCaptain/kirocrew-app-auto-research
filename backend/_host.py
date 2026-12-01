@@ -13,8 +13,9 @@ three kinds of host surface:
    sink logs locally, no lifecycle seam stands every campaign down.
 
 2. **Gateway services with no App Kit seam yet.** A campaign drives worker chat
-   slots through the host's autonudge loops, starts Dynamic Workflow runs,
-   ingests its report into the Knowledge Library and publishes an artifact.
+   slots through the host's autonudge loops, ingests its report into the
+   Knowledge Library and publishes an artifact. (Its Dynamic Workflow runs go
+   through ``ctx.workflows``, App Kit level 33: see :func:`workflows`.)
    None of that has a public seam, so it is resolved from the running gateway
    here by name through :func:`_host_attr` (``importlib``). Services and
    functions are looked up when an operation calls for them; the AutoNudge
@@ -128,6 +129,17 @@ def unbind(ctx: Any | None = None) -> None:
 def bound() -> Any | None:
     with _ctx_lock:
         return _ctx
+
+
+def workflows() -> Any | None:
+    """The bound context's ``ctx.workflows`` (App Kit level 33), or ``None``.
+
+    The gateway runs the workflows this app ships and declares
+    (``permissions.workflows``) as the app, and answers only for the runs it
+    started. With no such seam, workflow mode cannot start: nothing here reaches
+    the gateway's workflow service any other way.
+    """
+    return getattr(bound(), "workflows", None)
 
 
 def data_home() -> Path:
@@ -454,6 +466,11 @@ def capability_issues(ctx: Any) -> list[str]:
         issues.append(
             "campaigns stand down: this Kiro Crew cannot tell an app whether it is enabled "
             "(no ctx.lifecycle, App Kit level 2)"
+        )
+    if getattr(ctx, "workflows", None) is None:
+        issues.append(
+            "workflow-mode campaigns cannot start: this Kiro Crew does not run an app's own "
+            "workflows (no ctx.workflows, App Kit level 33)"
         )
     for issue, names in _CAPABILITIES:
         if any(_host_attr(module, name) is None for module, name in names):

@@ -1,9 +1,12 @@
 """Workflow-mode execution: a campaign run as a Dynamic Workflow.
 
-Owns starting the research template on the gateway's ``WorkflowService``,
-cancelling it, and the watchdog adapter that translates a run's events and
-result into the same cycle files, ``FINDINGS.md``, bookkeeping and SSE the
-dashboard already consumes. ``workflow_run.json`` records the run id and the
+Owns starting the research workflow this app ships (``workflows/research.py``,
+declared in ``permissions.workflows``) through ``ctx.workflows``, cancelling it,
+and the watchdog adapter that translates a run's events and result into the same
+cycle files, ``FINDINGS.md``, bookkeeping and SSE the dashboard already consumes.
+The gateway runs it as this app and answers only for the runs this app started,
+so a run recorded by an older copy of the app, which started it another way, reads
+as lost. ``workflow_run.json`` records the run id and the
 cycle offset, so a run resumed after a pause appends findings rather than
 re-indexing over the previous run's.
 """
@@ -28,7 +31,9 @@ from . import (
     untrusted,
 )
 from .storage import CampaignStatus
-from ..workflow_template import (
+from .. import _host
+from ..workflow_template import (  # noqa: F401 - the facade serves the script's text from here
+    RESEARCH_WORKFLOW_ID,
     RESEARCH_WORKFLOW_SOURCE,
     build_workflow_args,
 )
@@ -84,23 +89,25 @@ def _read_workflow_run_id(campaign_id: str) -> str | None:
 async def _launch_workflow(request: web.Request, cid: str) -> None:
     """Start the research methodology as a Dynamic Workflow (workflow mode).
 
-    Best-effort: if the gateway's WorkflowService is unavailable or the start
-    fails, mark the campaign FAILED so it doesn't sit zombie in RUNNING. The
-    watchdog adapter (`_poll_workflow_campaign`) translates the run's
-    events/result into the same cycle/findings files + SSE the UI already
-    consumes.
+    Best-effort: if this Kiro Crew cannot run the app's workflows
+    (``ctx.workflows``) or the start fails, mark the campaign FAILED so it doesn't
+    sit zombie in RUNNING. The watchdog adapter (`_poll_workflow_campaign`)
+    translates the run's events/result into the same cycle/findings files + SSE
+    the UI already consumes.
     """
-    state = request.app.get("state")
-    svc = getattr(state, "workflow_service", None) if state is not None else None
-    if svc is None:
+    workflows = _host.workflows()
+    if workflows is None:
         logger.warning(
-            "auto_research: workflow_service unavailable; cannot launch workflow for %s", cid
+            "auto_research: ctx.workflows unavailable; cannot launch workflow for %s", cid
         )
         await asyncio.to_thread(
             lifecycle.update_campaign_status,
             cid,
             CampaignStatus.FAILED,
-            error_message="Dynamic Workflow engine unavailable — cannot start workflow mode.",
+            error_message=(
+                "Dynamic Workflow engine unavailable — this Kiro Crew does not run "
+                "an app's own workflows, so workflow mode cannot start."
+            ),
         )
         lifecycle._emit_sse({"type": "failed", "campaign_id": cid})
         return
@@ -117,8 +124,8 @@ async def _launch_workflow(request: web.Request, cid: str) -> None:
         return
     args = build_workflow_args(dict(row))
     try:
-        res = await svc.start(
-            RESEARCH_WORKFLOW_SOURCE, name=agent_mode.research_slot_key(cid), args=args
+        res = await workflows.run(
+            RESEARCH_WORKFLOW_ID, args=args, name=agent_mode.research_slot_key(cid)
         )
     except Exception:
         logger.exception("auto_research: workflow start failed for %s", cid)
@@ -130,7 +137,7 @@ async def _launch_workflow(request: web.Request, cid: str) -> None:
         )
         lifecycle._emit_sse({"type": "failed", "campaign_id": cid})
         return
-    run_id = (res or {}).get("run_id")
+    run_id = getattr(res, "run_id", "") or ""
     if run_id:
         # The write creates the campaign dir, and the action handler holds the
         # transition lock here, so it settles before a cancellation can release
@@ -140,24 +147,30 @@ async def _launch_workflow(request: web.Request, cid: str) -> None:
         )
         lifecycle._audit("campaign_workflow_started", cid)
     else:
-        logger.warning("auto_research: workflow start returned no run_id for %s: %s", cid, res)
+        refused = str(getattr(res, "refused", "") or "")
+        logger.warning(
+            "auto_research: workflow start returned no run_id for %s: %s %s",
+            cid,
+            refused,
+            getattr(res, "error", ""),
+        )
         await asyncio.to_thread(
             lifecycle.update_campaign_status,
             cid,
             CampaignStatus.FAILED,
-            error_message="Workflow start returned no run ID.",
+            error_message="Workflow start returned no run ID"
+            + (f" ({refused})." if refused else "."),
         )
         lifecycle._emit_sse({"type": "failed", "campaign_id": cid})
 
 
 async def _stop_workflow(request: web.Request, cid: str) -> None:
     """Cancel a campaign's Dynamic Workflow run (workflow mode). Best-effort."""
-    state = request.app.get("state")
-    svc = getattr(state, "workflow_service", None) if state is not None else None
+    workflows = _host.workflows()
     run_id = await asyncio.to_thread(_read_workflow_run_id, cid)
-    if svc is not None and run_id:
+    if workflows is not None and run_id:
         try:
-            await svc.cancel(run_id)
+            await workflows.cancel(run_id)
         except Exception:
             logger.exception("auto_research: workflow cancel failed for %s", cid)
 
@@ -170,7 +183,8 @@ async def _poll_workflow_campaign(
     finishes becomes a cycle finding; on terminal the run's report is written to
     FINDINGS.md and the campaign is marked COMPLETE/FAILED. Best-effort — never
     raises into the watchdog. ``observed_started_at`` fences every terminal
-    write to the run generation this poll actually observed.
+    write to the run generation this poll actually observed. ``state`` is the
+    dashboard state the watchdog holds; the run is read through ``ctx.workflows``.
     """
     try:
         event_loop = asyncio.get_running_loop()
@@ -181,15 +195,15 @@ async def _poll_workflow_campaign(
             # text is masked rather than persisting credential-laden LLM output.
             return untrusted._redact_finding({"v": text})["v"] if text else ""
 
-        svc = getattr(state, "workflow_service", None) if state is not None else None
+        workflows = _host.workflows()
         run_id = await asyncio.to_thread(_read_workflow_run_id, campaign_id)
-        if svc is None or not run_id:
+        if workflows is None or not run_id:
             return
-        # svc.result() reads a file-backed snapshot (JSON on disk) — it does not
-        # mutate the event-loop-affine registry. Offloading to a thread avoids
-        # blocking the loop on file I/O while remaining safe to call concurrently
-        # (reads only, no shared mutable state with the loop).
-        snap = await asyncio.to_thread(svc.result, run_id)
+        # The gateway answers only for a run this app started, as a detached,
+        # redacted copy; any refusal (an unknown run, one an older copy started
+        # another way) carries no snapshot and reads as lost below.
+        answer = await workflows.result(run_id)
+        snap = getattr(answer, "snapshot", None)
         if not snap:
             # Bounded-poll fallback: if the run snapshot is gone (LRU eviction,
             # lost record) and the campaign has been RUNNING for > 1h with no

@@ -45,6 +45,7 @@ class FakeCtx:
     audit: Any = None
     lifecycle: Any = None
     http_app: Any = None
+    workflows: Any = None
     health: FakeHealth = field(default_factory=FakeHealth)
 
 
