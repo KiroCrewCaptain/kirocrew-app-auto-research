@@ -1,4 +1,4 @@
-"""A stand-in for the gateway's ``ctx.workflows`` (App Kit level 33), for the app's tests.
+"""A stand-in for the gateway's ``ctx.workflows`` (App Kit level 34), for the app's tests.
 
 Workflow mode reaches its runs only through the seam on the bound context
 (``backend._host.workflows``). ``bind_workflows`` puts a fake there, built from the
