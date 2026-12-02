@@ -8,7 +8,7 @@ on a test's own ``web.Application``, with aiohttp's router doing the matching
 under the same prefix, so a test request uses the URL a dashboard request uses
 and ``ctx.http_app`` is that application, as the gateway's is.
 
-``make_ctx`` builds the context at App Kit level 36 with the host's real
+``make_ctx`` builds the context at App Kit level 37 with the host's real
 ``ScrubSDK``, ``AuditSDK`` and ``AppLifecycleSDK`` (Kiro Crew is a pinned test
 dependency), and the fakes of ``host_seam_fakes.py`` for the seams that drive
 live gateway services (``chat_slots``, ``auto_approve``, ``turns``). The
@@ -43,7 +43,7 @@ class FakeHealth:
 class FakeCtx:
     data_dir: Path
     name: str = "auto-research"
-    sdk_level: int = 36
+    sdk_level: int = 37
     scrub: Any = None
     audit: Any = None
     lifecycle: Any = None

@@ -259,16 +259,16 @@ kirodotdev/KiroCrew#36321, now on Kiro Crew `main`).
 
 Kiro Crew 0.13.0 or later (`minKiroCrewVersion`) serves the app's routes (App
 Kit level 1 structural route records). Everything else comes through public
-seams, all published by App Kit level 35, with two level-36 names detected when
+seams, all published by App Kit level 35, with two level-37 names detected when
 they are used:
 
 - the App Kit context: `ctx.scrub` (redaction of everything the agent wrote
   before it is shown), `ctx.audit` (the security event log), `ctx.lifecycle`
   (whether the app is switched on; without it every campaign stands down),
   `ctx.http_app` (the dashboard state the watchdog hands on), `ctx.chat_slots`
-  (the research agent's chat slot and its AutoNudge loop; level 36 adds the
+  (the research agent's chat slot and its AutoNudge loop; level 37 adds the
   loop's pause and revive), `ctx.auto_approve` (the agent's bounded tool
-  approval; level 36 adds the check for a revoke), `ctx.turns` (the question
+  approval; level 37 adds the check for a revoke), `ctx.turns` (the question
   planner and the report draft), `ctx.model_list` (the model picker),
   `ctx.workflows` (Dynamic Workflow mode), and `ctx.app_token()` with
   `ctx.gateway_origin()` for the two Kiro Crew routes the manifest declares (the

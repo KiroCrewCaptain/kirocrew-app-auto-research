@@ -9,7 +9,7 @@ points, and above all its fallback: never more permissive than the host. Text is
 masked when there is no scrubber, a campaign stands down when the context has no
 lifecycle seam to say the app is enabled, an SDK name a gateway lacks refuses its
 operation, and agent mode launches no worker without the chat slot seam and its
-level-36 loop control.
+level-37 loop control.
 
 Also here: the app's answer to core's stopped-loop seam (through the registry core
 hands ``backend.seams:register``), ``on_shutdown``, the ``GET /models`` route and

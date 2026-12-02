@@ -122,7 +122,7 @@ def _autonudge_instance(state: Any = None) -> Any | None:
 async def pause_loop(view: Any, loop_id: str, *, marker: str | None = None) -> Any | None:
     """Pause this app's loop *loop_id*, with a verdict *marker* when given.
 
-    Through the view's ``update`` (App Kit level 36): a pause with no marker records
+    Through the view's ``update`` (App Kit level 37): a pause with no marker records
     ``manual``; one with a marker applies only while the loop is active. A host
     without ``update`` pauses with ``deactivate_and_wait``, which records no marker.
     A loop the gateway no longer counts as the app's (its slot went cold meanwhile)
@@ -257,7 +257,7 @@ def _grant_live(slot_key: str, slot: Any) -> bool | None:
 def worker_trust_revoked(slot_key: str, slot: Any) -> bool:
     """Whether a grant held on *slot* is gone without the app releasing it.
 
-    Needs the grant handle's ``holds`` (App Kit level 36); without it a revoke is
+    Needs the grant handle's ``holds`` (App Kit level 37); without it a revoke is
     never detected, and the watchdog never grants the same slot object again either.
     """
     live = _grant_live(slot_key, slot)

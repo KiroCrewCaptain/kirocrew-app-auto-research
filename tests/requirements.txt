@@ -11,7 +11,7 @@
 # loader and workflow validator, and its test helpers. The worker's chat slot,
 # AutoNudge loop and grant, the one-shot model call and the two gateway routes
 # are stood in by fakes that answer the way those public seams do
-# (tests/host_seam_fakes.py), since the level-36 loop controls are not on this
+# (tests/host_seam_fakes.py), since the level-37 loop controls are not on this
 # commit. The app's backend imports nothing of Kiro Crew but the public backend
 # SDK, by name, in backend/_host.py (tests/test_no_host_imports.py).
 aiohttp==3.14.3

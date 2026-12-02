@@ -26,7 +26,7 @@ kinds of host surface, and both are public:
    suspend-aware clock. Each is a delegate to the control the gateway itself
    enforces, so a check tightened later reaches the app with the wheel.
 
-Two names come from App Kit level 36 and are feature-detected on the object the
+Two names come from App Kit level 37 and are feature-detected on the object the
 seam returns, never assumed from a level: the AutoNudge view's ``update`` (pause,
 pause with a verdict marker, revive) and the grant handle's ``holds``. Without
 ``update`` agent mode refuses to start; without ``holds`` a person's revoke of
@@ -76,7 +76,7 @@ REQUIRED_SDK_LEVEL = 35
 #: The level that added the two feature-detected names: the AutoNudge view's
 #: ``update`` and the grant handle's ``holds``. Never compared with the host's
 #: level; it names the level for the health report and the pin.
-LOOP_CONTROL_SDK_LEVEL = 36
+LOOP_CONTROL_SDK_LEVEL = 37
 
 #: The level at which the gateway accepts this app's structural route records.
 ROUTE_RECORDS_SDK_LEVEL = 1
@@ -406,7 +406,7 @@ def nudges(state: Any = None) -> Any | None:
 
 
 def nudge_update(view: Any) -> Callable[..., Awaitable[Any]] | None:
-    """The view's ``update`` (App Kit level 36), or ``None`` on an older host."""
+    """The view's ``update`` (App Kit level 37), or ``None`` on an older host."""
     update = getattr(view, "update", None) if view is not None else None
     return update if callable(update) else None
 
@@ -436,7 +436,7 @@ def auto_approve() -> Any | None:
 
 
 def grant_holds(grants: Any) -> Callable[[Any, str], bool] | None:
-    """The grant handle's ``holds`` (App Kit level 36), or ``None`` on an older host."""
+    """The grant handle's ``holds`` (App Kit level 37), or ``None`` on an older host."""
     holds = getattr(grants, "holds", None) if grants is not None else None
     return holds if callable(holds) else None
 

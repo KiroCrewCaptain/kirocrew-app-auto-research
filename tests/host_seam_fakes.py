@@ -13,12 +13,12 @@ answering the way the seam does, as ``workflow_seam_helpers.py`` does for
   while the pin row names that legacy prefix (``legacy_prefixes``), which reaches
   only a slot the app already holds.
 * :class:`FakeAppNudges` is the AutoNudge view ``nudges()`` answers: only loops on
-  live slots the app owns. :class:`FakeAppNudges36` adds App Kit level 36's
+  live slots the app owns. :class:`FakeAppNudges37` adds App Kit level 37's
   ``update``, with its contract (own loops only; a marker stored as
   ``app:<app>:<marker>`` and applied only while the loop is active; a revival only
   from ``manual`` or ``app_disabled`` while the app's live slot holds the key).
 * :class:`FakeAutoApprove` is ``ctx.auto_approve`` (``hold``, ``release``,
-  ``release_slot``), and ``holds`` (level 36) unless built ``with_holds=False``.
+  ``release_slot``), and ``holds`` (level 37) unless built ``with_holds=False``.
 * :class:`FakeTurns` is ``ctx.turns`` (``run_oneshot``).
 * :class:`FakeGateway` serves the two declared host routes on a loopback test
   server and binds ``ctx.gateway_origin`` and ``ctx.app_token`` to it.
@@ -224,8 +224,8 @@ class FakeAppNudges:
         return True
 
 
-class FakeAppNudges36(FakeAppNudges):
-    """The level-36 view: ``update`` pauses, pauses with a marker, and revives."""
+class FakeAppNudges37(FakeAppNudges):
+    """The level-37 view: ``update`` pauses, pauses with a marker, and revives."""
 
     def __init__(self, sdk: "FakeChatSlots", service: FakeAutoNudge, state: Any) -> None:
         super().__init__(sdk, service, state)
@@ -426,7 +426,7 @@ class FakeChatSlots:
             http_app = getattr(_host.bound(), "http_app", None)
             getter = getattr(http_app, "get", None)
             state = getter("state") if callable(getter) else None
-        cls = FakeAppNudges36 if self.loop_control else FakeAppNudges
+        cls = FakeAppNudges37 if self.loop_control else FakeAppNudges
         view = self._views.get(id(state))
         if view is None or type(view) is not cls:
             view = cls(self, self.service, state)

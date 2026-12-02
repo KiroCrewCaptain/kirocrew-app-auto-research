@@ -77,7 +77,7 @@ change here.
 | `kiro_crew.security.{redact,redact_credentials,redact_exfiltration_urls}` with an import-failure flag (`campaign/untrusted.py:17-25`) | `ctx.scrub.outbound(text).text` (`_host.scrub_text`) | The level-0 scrub seam: the gateway's active policy on top of the same baseline passes. No context, no scrubber, a scrubber that raises or returns no text: every string is masked (`[REDACTED]`), and a worker slot's title falls back to its key. The facade no longer has `redact_credentials` / `redact_exfiltration_urls`; it has `redact`. |
 | `sel().log_api_access(caller="auto_research", operation=…, **extra)` (`campaign/lifecycle.py:76-97`) | `ctx.audit.record(operation, outcome, resources=…)` through the same `lifecycle._audit` (`_host.audit_log`) | The level-0 audit seam. Rows now read caller `app:auto-research` and operation `auto-research.<verb>` (the built-in wrote `auto_research` / `<verb>`); the extra fields (`parent=`, `slug=`, `source_id=`) are appended to `resources`. No audit seam is a logged warning, as a missing SEL module was. |
 | `kiro_crew.apps.manager.is_app_enabled` (`campaign/watchdog.py:37`) | `_host.is_app_enabled`, which reads `ctx.lifecycle.is_enabled()` of the bound context (App Kit level 2, KiroCrew #32648); `False` with no lifecycle seam, and for any name but this app's | The public seam for the app's own switch, so no private `apps.manager` name is reached. A watchdog that cannot tell stands down rather than drives loops, and `register_routes` reports it. |
-| `slot._trust = True/False`, the session's cached `approval_policy` and, since KiroCrew #30864, `revoke_slot_trust` (`campaign/agent_mode.py`, `campaign/watchdog.py`) | `ctx.auto_approve`: `hold(slot, "campaign-<cid>", ttl_secs=<time left of the 24 h cap>)` at launch and on a new slot object, `release(name, slot)` at the cap, and `holds(slot, name)` (App Kit level 36) for a person's revoke | A scoped grant on the app's own slot, SEL-audited, re-checked on every approval, capped at 24 h by the gateway and ended on a disable. The app never reads or writes `slot._trust` or `slot._trust_scope`. |
+| `slot._trust = True/False`, the session's cached `approval_policy` and, since KiroCrew #30864, `revoke_slot_trust` (`campaign/agent_mode.py`, `campaign/watchdog.py`) | `ctx.auto_approve`: `hold(slot, "campaign-<cid>", ttl_secs=<time left of the 24 h cap>)` at launch and on a new slot object, `release(name, slot)` at the cap, and `holds(slot, name)` (App Kit level 37) for a person's revoke | A scoped grant on the app's own slot, SEL-audited, re-checked on every approval, capped at 24 h by the gateway and ended on a disable. The app never reads or writes `slot._trust` or `slot._trust_scope`. |
 | `session_directive_apply_monitor` importing the built-in's `is_owned_research_slot`; since KiroCrew #28338 the built-in's `seams.py` registering it as core's `stopped_loop_tombstone` provider | `backend/seams.py:register(registry)`, which Kiro Crew calls itself from the adopted tree (`backend.seams:register`, App Kit level 33), with a registry that takes this app's own id alone; the predicate accepts both worker-key spellings | Core asks the seam, never the app, and the app's own hooks hold no registry. See gap 2. |
 | `kiro_crew.atomic_write.atomic_write` (`subquestion_queue.save_queue`, KiroCrew #28529) | `_fs.atomic_write`: the backend SDK's `atomic_write` | The unique staging name keeps two writers of one campaign apart, and the gateway's helper retries the Windows sharing-violation window. |
 | `kiro_crew.knowledge.store.{PENDING_REASON_PROP,PENDING_REASON_IMPORT_BUDGET}` (`campaign/publication.py`, KiroCrew #32528) | Nothing: the upload route answers `429` (`import_budget_exceeded`) before it adds a source | The app writes no Knowledge Library rows; see the behavior changes. |
@@ -105,9 +105,9 @@ state either: `request.app["state"]` is only handed on to `ctx.chat_slots`. Ever
 SDK name and context seam used is published by App Kit level 35 at the latest
 (`_host.REQUIRED_SDK_LEVEL`), and the package's own `SDK_LEVEL` is checked as well
 as the context's: below it every SDK name and seam reads as absent. Two names come
-from level 36 and are feature-detected on the object the seam returns: the
+from level 37 and are feature-detected on the object the seam returns: the
 AutoNudge view's `update` and the grant handle's `holds`. A pin of this tree needs
-`minAppSdkLevel` 36.
+`minAppSdkLevel` 37.
 
 | Built-in import or use | Here | App Kit level | Without it |
 |---|---|---|---|
@@ -121,8 +121,8 @@ AutoNudge view's `update` and the grant handle's `holds`. A pin of this tree nee
 | `kiro_crew.artifacts.{ArtifactStore,ArtifactNotFoundError}` | `POST =/api/artifacts` with the app's own report file (`<data_dir>/reports/<cid>.html`) as `source_path`, and `GET =/api/artifacts?source_path=` to find it again | 5 | `to-artifact` answers 503 with the reason and `report-status` answers `{slug: null}` |
 | `kiro_crew.apps.seams.{register,SEAM_STOPPED_LOOP_TOMBSTONE}` | `backend.seams:register(registry)`, called by Kiro Crew from the adopted tree with a registry for this app's id alone | 33 | Nothing answers the seam; see gap 2 |
 | `state.get_or_create_slot`, `state.get_slot`, `state._slots`, `slot.model = ...`, `slot.title`/`_titled`, `state.push_slot_title`, `state.push_slots_update`, `state.conversation_log.set_title` with `chat_utils.slot_history_key` | `ctx.chat_slots`: `get`, `restore(adopt_closed=True)`, `open(model=, agent="kirocrew-research")`, `set_model`, `set_title`, `status` | 7, 24 | Agent mode refuses to start: the campaign settles FAILED with the reason |
-| `kiro_crew.autonudge.get_instance`, its stop-reason constants, `svc.add(admission_check=...)`, `svc.get_by_slot`/`list_all`/`remove`/`update` | `ctx.chat_slots.arm_nudge`, `nudges(state)` (`get_by_slot`, `remove`), `nudge_stop_reasons()`, and `nudges(state).update(loop_id, active=, stopped_reason=)` | 7, 24, 36 (`update`) | Without the view or its `update`, agent mode refuses to start; a pause falls back to removing the loop |
-| `slot._trust`, `chat_utils_slots.{effective_session_key,revoke_slot_trust}`, `state.sessions.set_approval_policy` | `ctx.auto_approve.hold(slot, "campaign-<cid>", ttl_secs=...)`, `release`, and `holds(slot, name)` | 2, 36 (`holds`) | No grant: the worker asks for each tool approval. Without `holds`, a person's revoke is not detected, and the same slot object is never granted again |
+| `kiro_crew.autonudge.get_instance`, its stop-reason constants, `svc.add(admission_check=...)`, `svc.get_by_slot`/`list_all`/`remove`/`update` | `ctx.chat_slots.arm_nudge`, `nudges(state)` (`get_by_slot`, `remove`), `nudge_stop_reasons()`, and `nudges(state).update(loop_id, active=, stopped_reason=)` | 7, 24, 37 (`update`) | Without the view or its `update`, agent mode refuses to start; a pause falls back to removing the loop |
+| `slot._trust`, `chat_utils_slots.{effective_session_key,revoke_slot_trust}`, `state.sessions.set_approval_policy` | `ctx.auto_approve.hold(slot, "campaign-<cid>", ttl_secs=...)`, `release`, and `holds(slot, name)` | 2, 37 (`holds`) | No grant: the worker asks for each tool approval. Without `holds`, a person's revoke is not detected, and the same slot object is never granted again |
 | `request.app["state"]` read for the slot's `model_withheld` and `served_model` | The same two display fields, read off the slot `ctx.chat_slots.get` answers | 7 | `null` / `""` ("not known") |
 
 ### Fail closed
@@ -188,9 +188,9 @@ reason, no origin or app token refuses an export with a 503.
    manifest declares, with the app token. The wheel copy declares the same
    permissions, so adoption widens nothing (app-kit-platform.md § 33,
    "Permission parity"). What is left:
-   - The loop controls are App Kit level 36 (`nudges(state).update`,
+   - The loop controls are App Kit level 37 (`nudges(state).update`,
      `auto_approve.holds`). Before them, agent mode refuses to start and a
-     revoke is not detected; the pin needs `minAppSdkLevel` 36.
+     revoke is not detected; the pin needs `minAppSdkLevel` 37.
    - The page's "model fell back" notice reads `model_withheld` and
      `served_model` off the slot object `ctx.chat_slots.get` answers: display
      fields of the slot's sidebar row, not in `status()`. A host that drops them
@@ -247,7 +247,7 @@ Moving onto the public seams changes what a person can see in these places:
   names no legacy prefix, a legacy campaign's start settles FAILED with "Fork
   the campaign to continue it in a new one."
 - **A start the gateway cannot serve settles FAILED with its reason.** Without
-  `ctx.chat_slots`, AutoNudge, the level-36 loop control, or when `arm_nudge`
+  `ctx.chat_slots`, AutoNudge, the level-37 loop control, or when `arm_nudge`
   refuses, the start or Resume leaves the campaign FAILED with an error message
   the page shows, as workflow mode already did without `ctx.workflows`. The
   built-in left it RUNNING with no worker until the watchdog failed it.
@@ -313,7 +313,7 @@ Moving onto the public seams changes what a person can see in these places:
 | `0.1.0` | The port of the built-in at KiroCrew `4bb268b4e9`, brought up to `b81cf5a3ac`: the data-directory database and `ctx.lifecycle` |
 | `0.1.1` | The built-in's fixes up to KiroCrew `4e4bba39ea` |
 | `0.1.2` | The built-in's fixes up to KiroCrew `46f62deab7`; later, unreleased on their own: the declarations the wheel copy carries (the Knowledge Library upload, the artifact create, `agentTurns`, `chatSlots`, `workerAutoApprove`, the `research` workflow) and workflow mode on `ctx.workflows` |
-| `0.1.3` | Every host surface is public: the backend reaches Kiro Crew only through the App Kit context and the backend SDK, with no private gateway name left. The worker runs on `ctx.chat_slots` and `ctx.auto_approve`, the planner and report draft on `ctx.turns.run_oneshot`, the model list on `ctx.model_list`, and the two exports on the declared host routes with the app token; the stopped-loop provider is registered by Kiro Crew through `backend.seams:register(registry)`. See "Behavior changes in 0.1.3". It needs App Kit seam level 36 on the host that adopts it (`minAppSdkLevel` 36: `nudges(state).update` and `auto_approve.holds`, kirodotdev/KiroCrew#45836), and the wheel's declarations of `chatSlots` and `workerAutoApprove` (kirodotdev/KiroCrew#45824) |
+| `0.1.3` | Every host surface is public: the backend reaches Kiro Crew only through the App Kit context and the backend SDK, with no private gateway name left. The worker runs on `ctx.chat_slots` and `ctx.auto_approve`, the planner and report draft on `ctx.turns.run_oneshot`, the model list on `ctx.model_list`, and the two exports on the declared host routes with the app token; the stopped-loop provider is registered by Kiro Crew through `backend.seams:register(registry)`. See "Behavior changes in 0.1.3". It needs App Kit seam level 37 on the host that adopts it (`minAppSdkLevel` 37: `nudges(state).update` and `auto_approve.holds`, kirodotdev/KiroCrew#45836), and the wheel's declarations of `chatSlots` and `workerAutoApprove` (kirodotdev/KiroCrew#45824) |
 
 ## UI
 
@@ -345,7 +345,7 @@ has no streaming call). Strings are `t()` over `ui/i18n/<locale>.json` for all
 
 | Built-in test | Here | Change |
 |---|---|---|
-| `test/test_auto_research*.py`, `test/test_subquestion_queue.py`, the two helper modules, the built-in's `tests/test_windows_support.py` | `tests/`, same names | Module paths are `backend.*`. Registration goes through `tests/harness.py` (`mount`), which serves `register_routes(ctx)` and the two lifecycle hooks the way the gateway does on a test's own application. `tests/conftest.py` pins the data home and binds a level-36 context with the host's real `ScrubSDK`, `AuditSDK` and `AppLifecycleSDK`. Kiro Crew (one pinned public commit at App Kit level 35, `tests/requirements.txt`) is a test dependency, so the backend SDK's file helpers, the module loader, the manifest loader and the workflow validator are the real ones. The seams that drive live gateway services are stood in by `tests/host_seam_fakes.py`, each answering the way the seam does: `ctx.chat_slots` (with its AutoNudge view and the level-36 `update` contract), `ctx.auto_approve` (with `holds`), `ctx.turns` (an inert one-shot, so no test starts a model process) and the two declared host routes on a loopback test server (`FakeGateway`). Each also models a host without it. |
+| `test/test_auto_research*.py`, `test/test_subquestion_queue.py`, the two helper modules, the built-in's `tests/test_windows_support.py` | `tests/`, same names | Module paths are `backend.*`. Registration goes through `tests/harness.py` (`mount`), which serves `register_routes(ctx)` and the two lifecycle hooks the way the gateway does on a test's own application. `tests/conftest.py` pins the data home and binds a level-37 context with the host's real `ScrubSDK`, `AuditSDK` and `AppLifecycleSDK`. Kiro Crew (one pinned public commit at App Kit level 35, `tests/requirements.txt`) is a test dependency, so the backend SDK's file helpers, the module loader, the manifest loader and the workflow validator are the real ones. The seams that drive live gateway services are stood in by `tests/host_seam_fakes.py`, each answering the way the seam does: `ctx.chat_slots` (with its AutoNudge view and the level-37 `update` contract), `ctx.auto_approve` (with `holds`), `ctx.turns` (an inert one-shot, so no test starts a model process) and the two declared host routes on a loopback test server (`FakeGateway`). Each also models a host without it. |
 | `test_auto_research_campaign_contract.py` | same | The identity table names `backend._host` / `_fs` / `_compat` / `_json` as each collaborator's owner, plus a table proving the file and clock helpers are the backend SDK's own objects; the route table is the record list (no HEAD twins, plus `GET /models`); registration and the lifecycle hooks are tested as hooks; the log name is the app's. The names the facade no longer carries (`LLMPool`, the artifact store, the stop-reason constant) are pinned absent. |
 | `test_auto_research_facade.py` | same | The layering checks resolve relative imports first; the create-patch scan covers `tests/`. Dropped: `test_the_mirrored_owner_ratchet_sees_the_facade`, which imports a Kiro Crew repository-wide ratchet module. |
 | `test_auto_research_onloop_db.py` | same | The coroutine inventory names the hooks instead of `_start_watchdog` / `_stop_watchdog`; the guard is the app's own class. |
@@ -430,7 +430,7 @@ commit must be the ported tree.
 5. The catalog PR stays a draft, labelled hold-for-release, until the Kiro Crew
    release that ships adoption and the App Kit level-1 seams is published.
 
-From `0.1.3` the pin row needs `--min-sdk-level 36` (the AutoNudge view's
+From `0.1.3` the pin row needs `--min-sdk-level 37` (the AutoNudge view's
 `update` and the grant handle's `holds`, kirodotdev/KiroCrew#45836) and
 `legacySlotKeyPrefixes: ["research-"]`, so campaigns whose workers the built-in
 opened keep reaching them.

@@ -4,7 +4,7 @@ gateway cannot run, and pausing or stopping its AutoNudge loop.
 ``test_auto_research.py`` heads the suite and lists its parts.
 
 The seams are the stand-ins of ``host_seam_fakes.py``, bound on every test's
-context: they answer the way ``ctx.chat_slots`` (with App Kit level 36's
+context: they answer the way ``ctx.chat_slots`` (with App Kit level 37's
 ``nudges().update``) and ``ctx.auto_approve`` do.
 """
 
@@ -338,10 +338,10 @@ class TestLaunchRefusals:
     @pytest.mark.asyncio
     async def test_on_a_host_that_cannot_pause_or_revive_the_apps_loops(self, worker, emitted):
         state, slots, _grants, _service = worker
-        slots.loop_control = False  # a view without App Kit level 36's update
+        slots.loop_control = False  # a view without App Kit level 37's update
         cid = _campaign()
         await _h._launch_loop(_request(state), cid)
-        assert "App Kit level 36" in _failed_with(cid)
+        assert "App Kit level 37" in _failed_with(cid)
         assert slots.arms == [] and slots.opened == []
 
     @pytest.mark.asyncio

@@ -908,7 +908,7 @@ class TestWatchdogLoop:
     async def test_a_settled_run_leaves_the_marker_the_gateway_stores_then_no_loop(
         self, _isolate: Path, fast_watchdog, sse, monkeypatch: pytest.MonkeyPatch
     ):
-        """Against the level-36 view: the pause carries ``campaign_<status>``, the
+        """Against the level-37 view: the pause carries ``campaign_<status>``, the
         gateway stores it as ``app:auto-research:campaign_<status>``, and the loop is
         removed once the status has committed."""
         monkeypatch.setattr(h, "_unresponsive_deadline", lambda _idle: 0)
