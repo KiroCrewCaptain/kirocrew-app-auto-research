@@ -42,7 +42,7 @@ from backend.handlers import (
 )
 from harness import mount as register_routes
 from workflow_seam_helpers import bind_workflows
-from kiro_crew.on_loop_db import OnLoopDBGuard, OnLoopStoreError
+from backend.campaign.storage import STRICT_ON_LOOP_ENV, OnLoopDBGuard, OnLoopStoreError
 
 
 @pytest.fixture(autouse=True)
@@ -86,7 +86,7 @@ class TestOnLoopGuard:
         so a mis-wired call-site is never silent."""
         monkeypatch.setenv("KIROCREW_STRICT_ON_LOOP_PERSIST", "0")
         h._ON_LOOP_DB_GUARD.reset_throttle()  # reset throttle window
-        with caplog.at_level("WARNING", logger="kiro_crew.on_loop_db"):
+        with caplog.at_level("WARNING", logger="kirocrew.app.auto-research"):
             conn = _get_db()
             conn.close()
         assert any("event loop" in r.message for r in caplog.records)
@@ -95,7 +95,7 @@ class TestOnLoopGuard:
     async def test_on_loop_warning_is_throttled(self, monkeypatch, caplog):
         monkeypatch.setenv("KIROCREW_STRICT_ON_LOOP_PERSIST", "0")
         h._ON_LOOP_DB_GUARD.reset_throttle()
-        with caplog.at_level("WARNING", logger="kiro_crew.on_loop_db"):
+        with caplog.at_level("WARNING", logger="kirocrew.app.auto-research"):
             for _ in range(3):
                 conn = _get_db()
                 conn.close()
@@ -143,7 +143,13 @@ _DB_TOUCHING_FNS = frozenset(
         "_read_report_slug",
         "_read_export_row",
         "_persist_report_slug",
-        "_read_question_row",
+        "_read_column",
+        "_write_column",
+        "worker_slot_key",
+        "worker_slot_keys",
+        "record_worker_slot_key",
+        "knowledge_source_id",
+        "record_knowledge_source_id",
     }
 )
 
@@ -156,7 +162,6 @@ _HISTORIC_ASYNC_DEFS = frozenset(
         "_settle_before_cancellation",
         "_guarded_transition",
         "_expire_trust",
-        "_suspend_research_loops_while_disabled",
         "_record_new_cycle_from_watchdog",
         "_settle_campaign_from_watchdog",
         "_settle",
@@ -190,6 +195,16 @@ _HISTORIC_ASYNC_DEFS = frozenset(
         "route",
         "on_startup",
         "on_shutdown",
+        "recorded_worker_key",
+        "_worker_key_for_launch",
+        "_prepare_loop_launch",
+        "_fail_launch",
+        "open_worker_slot",
+        "pause_loop",
+        "_live_worker_slot",
+        "_live_report_slug",
+        "_publish_report_artifact",
+        "_add_findings_to_knowledge",
     }
 )
 
@@ -756,11 +771,24 @@ class TestWarnThrottleClock:
         assert time.monotonic  # imported and real
 
     def test_this_surface_stays_on_the_shared_switch(self):
-        """All six call sites here are offloaded, so this surface keeps the
-        shared ``KIROCREW_STRICT_ON_LOOP_PERSIST`` switch and the dev-mode arm --
-        a raise means genuinely new drift. The knowledge store deliberately
-        differs (its offload backlog is separate); pin that this one does not."""
-        from kiro_crew.on_loop_db import STRICT_ENV
-
-        assert h._ON_LOOP_DB_GUARD._strict_env == STRICT_ENV
+        """Every call site here is offloaded, so this surface keeps the shared
+        ``KIROCREW_STRICT_ON_LOOP_PERSIST`` switch (the one the gateway's own fully
+        offloaded stores read) and the dev-mode arm -- a raise means genuinely new
+        drift. The guard is the app's own, not a gateway name."""
+        assert STRICT_ON_LOOP_ENV == "KIROCREW_STRICT_ON_LOOP_PERSIST"
+        assert h._ON_LOOP_DB_GUARD._strict_env == STRICT_ON_LOOP_ENV
         assert h._ON_LOOP_DB_GUARD._include_dev_mode is True
+
+    @pytest.mark.asyncio
+    async def test_dev_mode_arms_the_raise_unless_the_switch_says_no(self, monkeypatch):
+        monkeypatch.delenv(STRICT_ON_LOOP_ENV, raising=False)
+        monkeypatch.setenv("KIROCREW_DEV_MODE", "1")
+        with pytest.raises(OnLoopStoreError):
+            _get_db()
+        monkeypatch.setenv(STRICT_ON_LOOP_ENV, "0")
+        h._ON_LOOP_DB_GUARD.reset_throttle()
+        _get_db().close()
+
+    def test_a_guard_is_a_module_level_object_of_the_apps_own_class(self):
+        assert isinstance(h._ON_LOOP_DB_GUARD, OnLoopDBGuard)
+        assert OnLoopDBGuard.__module__ == "backend.campaign.storage"

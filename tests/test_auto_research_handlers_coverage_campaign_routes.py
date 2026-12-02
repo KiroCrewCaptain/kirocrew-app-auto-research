@@ -1,19 +1,22 @@
 """Coverage for the auto-research routes that act on one campaign (``handlers.py``).
 
 The report, nudge and add-question routes; artifact export and the knowledge
-library, with their 404 / 409 / 503 taxonomy; the loop, suspend, question and
+library, with their 404 / 409 / 429 / 503 taxonomy; the loop, question and
 findings helpers behind them; ``_handle_action``'s worker dispatch; undecodable
 bodies; and emergent exploration. Isolation is the shape
 ``test_auto_research_handlers_coverage.py`` uses, from
 ``auto_research_handlers_coverage_helpers.py``: ``DB_PATH`` / ``RESEARCH_DIR`` in
 ``tmp_path``, every boundary patched, and handlers invoked through
-``make_mocked_request``, so no network, no subprocess and no real gateway.
+``make_mocked_request``. The worker's seams are ``host_seam_fakes.py``'s, and the
+two gateway routes the exports call are a ``FakeGateway`` on a loopback test
+server, so no subprocess and no real gateway.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -38,30 +41,36 @@ from auto_research_handlers_coverage_helpers import (
 )
 from dashboard_owner_helpers import as_owner
 
+from backend import _gateway_api, _host
 from backend import handlers as h
-from backend.campaign import LOGGER_NAME, publication
-from kiro_crew.autonudge import AutoNudgeService
+from backend.campaign import LOGGER_NAME, publication, storage
+from host_seam_fakes import FakeGateway, FakeState, bound_seams, worker_slot
 from kiro_crew.testing.wait import await_until
+from synthetic_credentials_helpers import github_classic
+
+SECRET = github_classic(seed=21)
+
+
+@pytest.fixture
+def worker(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """The worker's seams on the bound context, with one dashboard state they act on.
+
+    ``_autonudge_instance`` is the app's view of its own loops on that state, as
+    ``ctx.chat_slots.nudges(state)`` answers it.
+    """
+    slots, grants, service = bound_seams()
+    state = FakeState()
+    view = slots.nudges(state)
+    monkeypatch.setattr(h, "_autonudge_instance", lambda *_: view)
+    return SimpleNamespace(slots=slots, grants=grants, service=service, state=state, view=view)
 
 
 @pytest_asyncio.fixture
-async def nudges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """A real loop registry under ``tmp_path``, published as the autonudge service."""
-    svc = AutoNudgeService(base_dir=tmp_path / "autonudge")
-    await svc.start()
-    monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
-    try:
-        yield svc
-    finally:
-        svc.stop()
-
-
-def _stop_reasons(tmp_path: Path) -> list[str]:
-    """The reason of every stop record the ``nudges`` registry wrote."""
-    path = tmp_path / "autonudge" / "logs" / "autonudge_stops.jsonl"
-    if not path.exists():
-        return []
-    return [json.loads(line)["reason"] for line in path.read_text().splitlines()]
+async def gateway(bound_ctx):
+    """The two declared host routes on a loopback server, bound to the context."""
+    async with FakeGateway() as gw:
+        gw.bind(bound_ctx)
+        yield gw
 
 
 # --- report / nudge / add-question ----------------------------------------
@@ -229,163 +238,286 @@ class TestReportAndNudge:
 # --- artifact export ------------------------------------------------------
 
 
-class _FakeArtifact:
-    def __init__(self, slug: str) -> None:
-        self.slug = slug
-
-
 class TestArtifactRoutes:
+    """The report export goes through the gateway's artifact create route
+    (``=/api/artifacts``) with the app's token; its ``source_path`` dedup keeps
+    every export of one campaign on one artifact."""
+
     @pytest.mark.asyncio
-    async def test_report_status_without_the_artifact_system(
-        self, _isolate: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        monkeypatch.setattr(h, "_HAS_ARTIFACTS", False)
+    async def test_report_status_without_a_gateway_to_call(self, _isolate: Path):
         cid = _campaign()
         resp = await h._handle_report_status(_mk("GET", "s", app=_app(), match={"id": cid}))
         assert _body(resp) == {"slug": None}
 
     @pytest.mark.asyncio
-    async def test_report_status_of_a_missing_campaign_is_a_404(self, _isolate: Path):
+    async def test_report_status_of_a_missing_campaign_is_a_404(self, _isolate: Path, gateway):
         _campaign()
         resp = await h._handle_report_status(_mk("GET", "s", app=_app(), match={"id": "deadbeef"}))
         assert resp.status == 404
 
     @pytest.mark.asyncio
-    async def test_report_status_without_an_export_is_null(self, _isolate: Path):
+    async def test_report_status_without_an_export_is_null(self, _isolate: Path, gateway):
         cid = _campaign()
+        resp = await h._handle_report_status(_mk("GET", "s", app=_app(), match={"id": cid}))
+        assert _body(resp) == {"slug": None}
+        # Nothing was exported, so nothing is asked of the library.
+        assert gateway.requests == []
+
+    @pytest.mark.asyncio
+    async def test_report_status_returns_the_live_slug_by_source_path(
+        self, _isolate: Path, gateway
+    ):
+        cid = _campaign()
+        (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
+        exported = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
+        slug = _body(exported)["slug"]
+        resp = await h._handle_report_status(_mk("GET", "s", app=_app(), match={"id": cid}))
+        assert _body(resp) == {"slug": slug}
+        listed = gateway.of("list")[-1]
+        assert listed["query"] == {
+            "source_path": os.path.realpath(publication.report_file(cid))
+        }
+        assert listed["cookie"] == f"mc_token_{gateway.server.port}={gateway.token}"
+
+    @pytest.mark.asyncio
+    async def test_report_status_hides_a_deleted_artifact(self, _isolate: Path, gateway):
+        cid = _campaign()
+        (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
+        exported = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
+        del gateway.artifacts[_body(exported)["slug"]]
         resp = await h._handle_report_status(_mk("GET", "s", app=_app(), match={"id": cid}))
         assert _body(resp) == {"slug": None}
 
     @pytest.mark.asyncio
-    async def test_report_status_returns_a_live_slug(self, _isolate: Path):
-        cid = _campaign()
-        _set_slug(cid, "slug-1")
-        store = MagicMock()
-        with mock.patch.object(h, "ArtifactStore", return_value=store):
-            resp = await h._handle_report_status(_mk("GET", "s", app=_app(), match={"id": cid}))
-        assert _body(resp) == {"slug": "slug-1"}
-        store.get.assert_called_once_with("slug-1")
-
-    @pytest.mark.asyncio
-    async def test_report_status_hides_a_deleted_artifact(self, _isolate: Path):
-        cid = _campaign()
-        _set_slug(cid, "slug-1")
-        store = MagicMock()
-        store.get.side_effect = h.ArtifactNotFoundError("gone")
-        with mock.patch.object(h, "ArtifactStore", return_value=store):
-            resp = await h._handle_report_status(_mk("GET", "s", app=_app(), match={"id": cid}))
-        assert _body(resp) == {"slug": None}
-
-    @pytest.mark.asyncio
-    async def test_report_status_survives_a_broken_store(self, _isolate: Path):
-        cid = _campaign()
-        _set_slug(cid, "slug-1")
-        store = MagicMock()
-        store.get.side_effect = RuntimeError("store on fire")
-        with mock.patch.object(h, "ArtifactStore", return_value=store):
-            resp = await h._handle_report_status(_mk("GET", "s", app=_app(), match={"id": cid}))
-        assert _body(resp) == {"slug": None}
-
-    @pytest.mark.asyncio
-    async def test_to_artifact_without_the_artifact_system_is_a_503(
-        self, _isolate: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("listed", [True, False], ids=["still-listed", "deleted"])
+    async def test_a_slug_saved_without_a_report_file_is_looked_up_in_the_whole_list(
+        self, _isolate: Path, gateway, listed: bool
     ):
-        monkeypatch.setattr(h, "_HAS_ARTIFACTS", False)
+        """An export made before the report file existed has no source path to
+        filter on: its stored slug is answered while the library still lists it."""
         cid = _campaign()
+        _set_slug(cid, "legacy-1")
+        if listed:
+            gateway.artifacts["legacy-1"] = {
+                "slug": "legacy-1",
+                "name": "Research: old",
+                "kind": "html",
+                "source_path": "",
+                "content": "",
+                "version": 1,
+            }
+        resp = await h._handle_report_status(_mk("GET", "s", app=_app(), match={"id": cid}))
+        assert _body(resp) == {"slug": "legacy-1" if listed else None}
+        assert [r["query"] for r in gateway.of("list")] == [{}]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        [RuntimeError("library on fire"), _gateway_api.GatewayUnavailable("unreachable")],
+        ids=["broken", "unreachable"],
+    )
+    async def test_report_status_survives_a_failing_lookup(
+        self, _isolate: Path, gateway, monkeypatch: pytest.MonkeyPatch, failure: Exception
+    ):
+        cid = _campaign()
+        _set_slug(cid, "slug-1")
+
+        async def _list(**_query: str):
+            raise failure
+
+        monkeypatch.setattr(_gateway_api, "list_artifacts", _list)
+        resp = await h._handle_report_status(_mk("GET", "s", app=_app(), match={"id": cid}))
+        assert _body(resp) == {"slug": None}
+
+    @pytest.mark.asyncio
+    async def test_to_artifact_without_a_gateway_to_call_is_a_503(self, _isolate: Path):
+        cid = _campaign()
+        (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
+        resp = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
+        assert resp.status == 503
+        assert "Artifact system unavailable" in _body(resp)["error"]
+
+    @pytest.mark.asyncio
+    async def test_to_artifact_with_an_empty_origin_is_a_503(self, _isolate: Path, bound_ctx):
+        """``ctx.gateway_origin()`` answers ``""`` for a gateway bound to one
+        interface: there is nothing to call, and no port is guessed."""
+        cid = _campaign()
+        (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
+        bound_ctx.gateway_origin = lambda: ""
+
+        async def _token() -> str:
+            return "t"
+
+        bound_ctx.app_token = _token
         resp = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
         assert resp.status == 503
 
     @pytest.mark.asyncio
-    async def test_to_artifact_without_findings_is_a_404(self, _isolate: Path):
+    async def test_to_artifact_without_a_token_is_a_503(self, _isolate: Path, gateway):
+        """A disabled app gets no token, so the call is refused, never sent bare."""
+        cid = _campaign()
+        (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
+        gateway.token = ""
+        resp = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
+        assert resp.status == 503
+        assert gateway.requests == []
+        assert _get_slug(cid) is None
+
+    @pytest.mark.asyncio
+    async def test_to_artifact_without_findings_is_a_404(self, _isolate: Path, gateway):
         cid = _campaign()
         resp = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
         assert resp.status == 404
         assert _body(resp)["error"] == "No findings yet"
 
     @pytest.mark.asyncio
-    async def test_to_artifact_falls_back_to_a_mechanical_render(self, _isolate: Path):
+    async def test_to_artifact_falls_back_to_a_mechanical_render(
+        self, _isolate: Path, gateway, bound_ctx
+    ):
         cid = _campaign(sub_questions=[{"text": "Sub one", "status": "answered"}])
         (h._campaign_dir(cid) / "FINDINGS.md").write_text("Line one\n\nLine two")
-        store = MagicMock()
-        store.create.return_value = _FakeArtifact("slug-new")
-        with mock.patch.object(h, "ArtifactStore", return_value=store):
-            resp = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
+        req = _mk("POST", "a", app=_app(), match={"id": cid})
+        resp = await h._handle_to_artifact(req)
         assert resp.status == 201
-        assert _body(resp) == {
-            "slug": "slug-new",
-            "name": _body(resp)["name"],
-            "regenerated": False,
-        }
-        html = store.create.call_args.kwargs["content"]
+        body = _body(resp)
+        assert body == {"slug": body["slug"], "name": body["name"], "regenerated": False}
+        (created,) = gateway.of("create")
+        html = created["body"]["content"]
         assert "<!DOCTYPE html>" in html
         assert "Line one" in html
         assert "✅ Sub one" in html
-        assert _get_slug(cid) == "slug-new"
+        assert created["body"]["kind"] == "html"
+        assert created["body"]["tags"] == ["research"]
+        assert _get_slug(cid) == body["slug"]
+        # The draft was asked of a one-shot charged to the person who clicked.
+        (call,) = bound_ctx.turns.calls
+        assert call["label"] == "report"
+        assert call["on_behalf_of"] is req
 
     @pytest.mark.asyncio
-    async def test_to_artifact_prefers_the_llm_authored_html(self, _isolate: Path):
+    async def test_the_report_file_is_the_source_path_and_holds_the_html(
+        self, _isolate: Path, gateway
+    ):
         cid = _campaign()
         (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
-        pool = SimpleNamespace(
-            send=AsyncMock(return_value="```html\n<!DOCTYPE html><p>authored</p>\n```")
-        )
-        store = MagicMock()
-        store.create.return_value = _FakeArtifact("slug-new")
-        with mock.patch.object(h, "ArtifactStore", return_value=store):
-            resp = await h._handle_to_artifact(
-                _mk("POST", "a", app=_app(auto_research_llm_pool=pool), match={"id": cid})
-            )
+        resp = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
         assert resp.status == 201
-        assert store.create.call_args.kwargs["content"] == "<!DOCTYPE html><p>authored</p>"
+        (created,) = gateway.of("create")
+        report = publication.report_file(cid)
+        assert created["body"]["source_path"] == os.path.realpath(report)
+        # In the app's own data directory, never the agent-writable campaign dir.
+        assert report.parent.parent == _host.app_data_dir()
+        assert not report.resolve().is_relative_to(h._campaign_dir(cid).resolve())
+        assert report.read_text(encoding="utf-8") == created["body"]["content"]
+        assert created["cookie"] == f"mc_token_{gateway.server.port}={gateway.token}"
 
     @pytest.mark.asyncio
-    async def test_to_artifact_falls_back_when_the_llm_fails(self, _isolate: Path):
+    async def test_to_artifact_prefers_the_llm_authored_html(
+        self, _isolate: Path, gateway, bound_ctx
+    ):
         cid = _campaign()
         (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
-        pool = SimpleNamespace(send=AsyncMock(side_effect=RuntimeError("pool down")))
-        store = MagicMock()
-        store.create.return_value = _FakeArtifact("slug-new")
-        with mock.patch.object(h, "ArtifactStore", return_value=store):
-            resp = await h._handle_to_artifact(
-                _mk("POST", "a", app=_app(auto_research_llm_pool=pool), match={"id": cid})
-            )
+        bound_ctx.turns.reply = "```html\n<!DOCTYPE html><p>authored</p>\n```"
+        resp = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
         assert resp.status == 201
-        assert "<!DOCTYPE html>" in store.create.call_args.kwargs["content"]
+        assert gateway.of("create")[0]["body"]["content"] == "<!DOCTYPE html><p>authored</p>"
 
     @pytest.mark.asyncio
-    async def test_to_artifact_reuses_a_live_slug_as_a_new_version(self, _isolate: Path):
+    async def test_to_artifact_falls_back_when_the_llm_fails(
+        self, _isolate: Path, gateway, bound_ctx
+    ):
         cid = _campaign()
         (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
-        _set_slug(cid, "slug-old")
-        store = MagicMock()
-        store.update.return_value = _FakeArtifact("slug-old")
-        with mock.patch.object(h, "ArtifactStore", return_value=store):
-            resp = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
-        assert resp.status == 200
-        assert _body(resp)["regenerated"] is True
-        store.create.assert_not_called()
-        assert store.update.call_args.kwargs["snapshot"] is True
+        bound_ctx.turns.reply = RuntimeError("one-shot refused")
+        resp = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
+        assert resp.status == 201
+        assert "<!DOCTYPE html>" in gateway.of("create")[0]["body"]["content"]
 
     @pytest.mark.asyncio
-    async def test_to_artifact_rebinds_when_the_stored_slug_is_dead(self, _isolate: Path):
+    async def test_to_artifact_without_one_shots_renders_mechanically(
+        self, _isolate: Path, gateway, bound_ctx
+    ):
+        cid = _campaign()
+        (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
+        bound_ctx.turns = None
+        resp = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
+        assert resp.status == 201
+        assert "<!DOCTYPE html>" in gateway.of("create")[0]["body"]["content"]
+
+    @pytest.mark.asyncio
+    async def test_the_artifact_name_and_content_are_redacted(self, _isolate: Path, gateway):
+        cid = _campaign(question=f"How do teams rotate {SECRET} safely?")
+        (h._campaign_dir(cid) / "FINDINGS.md").write_text(f"found {SECRET} in a config")
+        resp = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
+        assert resp.status == 201
+        body = gateway.of("create")[0]["body"]
+        assert SECRET not in body["name"]
+        assert SECRET not in body["content"]
+        assert SECRET not in publication.report_file(cid).read_text(encoding="utf-8")
+
+    @pytest.mark.asyncio
+    async def test_to_artifact_reuses_the_artifact_as_a_new_version(
+        self, _isolate: Path, gateway
+    ):
+        cid = _campaign()
+        (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings one")
+        first = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
+        (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings two")
+        second = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
+        assert (first.status, second.status) == (201, 200)
+        assert _body(second)["regenerated"] is True
+        assert _body(second)["slug"] == _body(first)["slug"]
+        (art,) = gateway.artifacts.values()
+        assert art["version"] == 2
+        assert "findings two" in art["content"]
+
+    @pytest.mark.asyncio
+    async def test_to_artifact_rebinds_when_the_stored_slug_is_dead(
+        self, _isolate: Path, gateway
+    ):
         cid = _campaign()
         (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
         _set_slug(cid, "slug-dead")
-        store = MagicMock()
-        store.get.side_effect = h.ArtifactNotFoundError("gone")
-        store.create.return_value = _FakeArtifact("slug-fresh")
-        with mock.patch.object(h, "ArtifactStore", return_value=store):
-            resp = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
+        resp = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
         assert resp.status == 201
         assert _body(resp)["regenerated"] is False
-        assert _get_slug(cid) == "slug-fresh"
+        assert _get_slug(cid) == _body(resp)["slug"] != "slug-dead"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("refused", "answered"), [(413, 413), (409, 409), (500, 503)])
+    async def test_a_refused_create_answers_with_the_routes_reason(
+        self, _isolate: Path, gateway, refused: int, answered: int
+    ):
+        cid = _campaign()
+        (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
+        gateway.artifact_status = refused
+        resp = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
+        assert resp.status == answered
+        assert _body(resp) == {"error": "refused"}
+        assert _get_slug(cid) is None
+
+    @pytest.mark.asyncio
+    async def test_an_unreachable_gateway_is_a_503(
+        self, _isolate: Path, gateway, monkeypatch: pytest.MonkeyPatch
+    ):
+        cid = _campaign()
+        (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
+
+        async def _create(_body: dict):
+            raise _gateway_api.GatewayUnavailable("the gateway could not be reached")
+
+        monkeypatch.setattr(_gateway_api, "create_artifact", _create)
+        resp = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid}))
+        assert resp.status == 503
+        assert "could not be reached" in _body(resp)["error"]
 
     @pytest.mark.asyncio
     async def test_concurrent_first_exports_share_one_artifact(
-        self, _isolate: Path, monkeypatch: pytest.MonkeyPatch
+        self, _isolate: Path, gateway, monkeypatch: pytest.MonkeyPatch
     ):
-        """Two first exports that both read an unbound slug must not each create
-        an artifact: the later slug persist would orphan the other one."""
+        """Two first exports that both read an unbound slug must bind one
+        artifact: the per-campaign export lock serializes the slug read, the
+        create and the slug persist."""
         cid = _campaign()
         (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
         authoring = 0
@@ -401,29 +533,20 @@ class TestArtifactRoutes:
             return "<p>report</p>"
 
         monkeypatch.setattr(publication, "_author_report_html", _author)
-        created: list[str] = []
-
-        def _create(**_k):
-            created.append(f"slug-{len(created) + 1}")
-            return _FakeArtifact(created[-1])
-
-        store = MagicMock()
-        store.create.side_effect = _create
-        store.update.side_effect = lambda slug, **_k: _FakeArtifact(slug)
-        with mock.patch.object(h, "ArtifactStore", return_value=store):
-            # Bounded: if the exports stop overlapping in authoring, the first one
-            # waits forever for the second, and the test must fail by name.
-            first, second = await await_until(
-                asyncio.gather(
-                    h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid})),
-                    h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid})),
-                ),
-                what="both concurrent first exports",
-            )
-        assert created == ["slug-1"]
+        # Bounded: if the exports stop overlapping in authoring, the first one
+        # waits forever for the second, and the test must fail by name.
+        first, second = await await_until(
+            asyncio.gather(
+                h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid})),
+                h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": cid})),
+            ),
+            what="both concurrent first exports",
+        )
+        assert len(gateway.artifacts) == 1
+        (slug,) = gateway.artifacts
         assert sorted([first.status, second.status]) == [200, 201]
-        assert _body(first)["slug"] == _body(second)["slug"] == "slug-1"
-        assert _get_slug(cid) == "slug-1"
+        assert _body(first)["slug"] == _body(second)["slug"] == slug
+        assert _get_slug(cid) == slug
         assert not publication._report_export_locks
 
     def test_render_escapes_hostile_findings_and_bare_sub_questions(self):
@@ -459,49 +582,51 @@ def _get_slug(cid: str) -> str | None:
 
 
 class TestKnowledgeRoutes:
+    """The findings go to the gateway's Knowledge Library upload route
+    (``=/api/knowledge/ingest``); the source id it answers is recorded on the
+    campaign, which is what the status probe answers from."""
+
     @pytest.mark.asyncio
-    async def test_status_without_a_knowledge_store_is_false(self, _isolate: Path):
+    async def test_status_without_a_recorded_source_is_false(self, _isolate: Path):
         cid = _campaign()
         resp = await h._handle_knowledge_status(_mk("GET", "k", app=_app(), match={"id": cid}))
         assert _body(resp) == {"in_library": False}
 
     @pytest.mark.asyncio
-    async def test_status_reports_an_existing_source(self, _isolate: Path):
+    async def test_status_reports_the_recorded_source(self, _isolate: Path):
         cid = _campaign()
-        store = MagicMock()
-        store.get_source_by_uri.return_value = {"id": 7}
-        app = _app(state=SimpleNamespace(knowledge_store=store))
-        resp = await h._handle_knowledge_status(_mk("GET", "k", app=app, match={"id": cid}))
-        assert _body(resp) == {"in_library": True, "source_id": 7}
-        expected = str((h._campaign_dir(cid) / "findings_for_knowledge.md").resolve())
-        store.get_source_by_uri.assert_called_once_with(expected)
+        storage.record_knowledge_source_id(cid, "src-7")
+        resp = await h._handle_knowledge_status(_mk("GET", "k", app=_app(), match={"id": cid}))
+        assert _body(resp) == {"in_library": True, "source_id": "src-7"}
 
     @pytest.mark.asyncio
-    async def test_status_reports_absence(self, _isolate: Path):
+    async def test_status_survives_a_broken_record_read(
+        self, _isolate: Path, monkeypatch: pytest.MonkeyPatch
+    ):
         cid = _campaign()
-        store = MagicMock()
-        store.get_source_by_uri.return_value = None
-        app = _app(state=SimpleNamespace(knowledge_store=store))
-        resp = await h._handle_knowledge_status(_mk("GET", "k", app=app, match={"id": cid}))
+
+        def _broken(_cid: str) -> str:
+            raise RuntimeError("db gone")
+
+        monkeypatch.setattr(storage, "knowledge_source_id", _broken)
+        resp = await h._handle_knowledge_status(_mk("GET", "k", app=_app(), match={"id": cid}))
         assert _body(resp) == {"in_library": False}
 
-    @pytest.mark.asyncio
-    async def test_status_survives_a_broken_store(self, _isolate: Path):
+    def test_the_recorded_source_is_not_served_with_the_campaign(self, _isolate: Path):
         cid = _campaign()
-        store = MagicMock()
-        store.get_source_by_uri.side_effect = RuntimeError("index corrupt")
-        app = _app(state=SimpleNamespace(knowledge_store=store))
-        resp = await h._handle_knowledge_status(_mk("GET", "k", app=app, match={"id": cid}))
-        assert _body(resp) == {"in_library": False}
+        storage.record_knowledge_source_id(cid, "src-7")
+        assert "knowledge_source_id" not in h.get_campaign(cid)
+        assert all("knowledge_source_id" not in c for c in h.list_campaigns())
 
     @pytest.mark.asyncio
-    async def test_ingest_without_findings_is_a_404(self, _isolate: Path):
+    async def test_ingest_without_findings_is_a_404(self, _isolate: Path, gateway):
         cid = _campaign()
         resp = await h._handle_to_knowledge(_mk("POST", "k", app=_app(), match={"id": cid}))
         assert resp.status == 404
+        assert gateway.requests == []
 
     @pytest.mark.asyncio
-    async def test_ingest_without_a_store_is_a_503(self, _isolate: Path):
+    async def test_ingest_without_a_gateway_to_call_is_a_503(self, _isolate: Path):
         cid = _campaign()
         (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
         resp = await h._handle_to_knowledge(_mk("POST", "k", app=_app(), match={"id": cid}))
@@ -509,108 +634,96 @@ class TestKnowledgeRoutes:
         assert "Knowledge Library unavailable" in _body(resp)["error"]
 
     @pytest.mark.asyncio
-    async def test_ingest_without_a_pipeline_is_a_503(self, _isolate: Path):
+    async def test_ingest_without_a_token_is_a_503(self, _isolate: Path, gateway):
         cid = _campaign()
         (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
-        app = _app(state=SimpleNamespace(knowledge_store=MagicMock()))
-        resp = await h._handle_to_knowledge(_mk("POST", "k", app=app, match={"id": cid}))
+        gateway.token = ""
+        resp = await h._handle_to_knowledge(_mk("POST", "k", app=_app(), match={"id": cid}))
         assert resp.status == 503
-        assert "pipeline" in _body(resp)["error"]
+        assert "Knowledge Library unavailable" in _body(resp)["error"]
+        assert gateway.requests == []
+        assert storage.knowledge_source_id(cid) is None
 
     @pytest.mark.asyncio
-    async def test_ingest_refuses_a_duplicate(self, _isolate: Path):
+    async def test_ingest_refuses_a_recorded_duplicate(self, _isolate: Path, gateway):
         cid = _campaign()
         (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
-        store = MagicMock()
-        store.get_source_by_uri.return_value = {"id": 3}
-        app = _app(
-            state=SimpleNamespace(knowledge_store=store),
-            knowledge_pipeline=SimpleNamespace(ingest_file=AsyncMock()),
-        )
-        resp = await h._handle_to_knowledge(_mk("POST", "k", app=app, match={"id": cid}))
+        storage.record_knowledge_source_id(cid, "src-3")
+        resp = await h._handle_to_knowledge(_mk("POST", "k", app=_app(), match={"id": cid}))
         assert resp.status == 409
-        assert _body(resp) == {"error": "Already in Knowledge Library", "id": 3}
+        assert _body(resp) == {"error": "Already in Knowledge Library", "id": "src-3"}
+        assert gateway.requests == []
 
     @pytest.mark.asyncio
-    async def test_ingest_writes_a_sanitized_copy_and_marks_it_synced(self, _isolate: Path):
+    async def test_ingest_uploads_the_scrubbed_findings_and_records_the_source(
+        self, _isolate: Path, gateway
+    ):
         cid = _campaign()
-        (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings body")
-        store = MagicMock()
-        store.get_source_by_uri.return_value = None
-        store.add_source.return_value = 11
-        pipeline = SimpleNamespace(ingest_file=AsyncMock())
-        app = _app(state=SimpleNamespace(knowledge_store=store), knowledge_pipeline=pipeline)
-        resp = await h._handle_to_knowledge(_mk("POST", "k", app=app, match={"id": cid}))
+        (h._campaign_dir(cid) / "FINDINGS.md").write_text(f"findings body with {SECRET}")
+        resp = await h._handle_to_knowledge(_mk("POST", "k", app=_app(), match={"id": cid}))
         assert resp.status == 201
-        assert _body(resp) == {"id": 11, "status": "ingesting"}
-        sanitized = h._campaign_dir(cid) / "findings_for_knowledge.md"
-        assert sanitized.read_text() == "findings body"
-        await _drain_bg_tasks(app)
-        pipeline.ingest_file.assert_awaited_once()
-        statuses = [c.args[0] for c in store.db.execute.call_args_list]
-        assert any("'synced'" in s for s in statuses)
+        assert _body(resp) == {"id": "src-1", "status": "ingesting"}
+        (upload,) = gateway.of("ingest")
+        assert upload["field"] == "file"
+        assert upload["filename"] == f"research-lab-{cid}.md"
+        assert upload["cookie"] == f"mc_token_{gateway.server.port}={gateway.token}"
+        assert "findings body" in upload["content"]
+        assert SECRET not in upload["content"]
+        assert storage.knowledge_source_id(cid) == "src-1"
+        # No copy of the findings is left in the agent-writable campaign dir.
+        assert not (h._campaign_dir(cid) / "findings_for_knowledge.md").exists()
+        # The second add is the 409 the status probe agrees with.
+        again = await h._handle_to_knowledge(_mk("POST", "k", app=_app(), match={"id": cid}))
+        assert again.status == 409
+        status = await h._handle_knowledge_status(_mk("GET", "k", app=_app(), match={"id": cid}))
+        assert _body(status) == {"in_library": True, "source_id": "src-1"}
 
     @pytest.mark.asyncio
-    async def test_ingest_store_statements_run_off_the_event_loop(self, _isolate: Path):
-        """Every store statement for the
-        to-knowledge flow must run in a worker thread, so a lock wait on the
-        store's busy timeout stalls a thread instead of the event loop (which
-        the watchdog would kill). Pins add_source, the syncing/synced UPDATEs,
-        and their commits to non-loop threads."""
-        import threading
-
+    async def test_a_spent_import_budget_adds_nothing_and_says_so(self, _isolate: Path, gateway):
         cid = _campaign()
-        (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings body")
-        loop_thread = threading.get_ident()
-        seen_threads: list[int] = []
-
-        def _record(*_a, **_k):
-            seen_threads.append(threading.get_ident())
-            return MagicMock()
-
-        store = MagicMock()
-        store.get_source_by_uri.side_effect = lambda *_a: (_record(), None)[1]
-        store.add_source.side_effect = lambda **_k: (_record(), 11)[1]
-        store.db.execute.side_effect = _record
-        store.db.commit.side_effect = _record
-        pipeline = SimpleNamespace(ingest_file=AsyncMock())
-        app = _app(state=SimpleNamespace(knowledge_store=store), knowledge_pipeline=pipeline)
-        resp = await h._handle_to_knowledge(_mk("POST", "k", app=app, match={"id": cid}))
-        assert resp.status == 201
-        await _drain_bg_tasks(app)
-        # get_source_by_uri + add_source + 2 UPDATEs + 2 commits all recorded,
-        # none on the loop.
-        assert len(seen_threads) >= 6
-        assert all(t != loop_thread for t in seen_threads)
+        (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
+        gateway.knowledge_status = 429
+        resp = await h._handle_to_knowledge(_mk("POST", "k", app=_app(), match={"id": cid}))
+        assert resp.status == 429
+        body = _body(resp)
+        assert body["code"] == "import_budget_exceeded"
+        assert "Try again" in body["error"]
+        assert storage.knowledge_source_id(cid) is None
+        # Once the budget clears, the same campaign is added.
+        gateway.knowledge_status = 200
+        retry = await h._handle_to_knowledge(_mk("POST", "k", app=_app(), match={"id": cid}))
+        assert retry.status == 201
+        assert storage.knowledge_source_id(cid) == "src-1"
 
     @pytest.mark.asyncio
-    async def test_ingest_failure_marks_the_source_errored(self, _isolate: Path):
+    @pytest.mark.parametrize(("refused", "answered"), [(413, 413), (400, 400), (500, 503)])
+    async def test_a_refused_upload_records_nothing_and_names_the_reason(
+        self, _isolate: Path, gateway, refused: int, answered: int
+    ):
         cid = _campaign()
-        (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings body")
-        store = MagicMock()
-        store.get_source_by_uri.return_value = None
-        store.add_source.return_value = 12
-        pipeline = SimpleNamespace(ingest_file=AsyncMock(side_effect=RuntimeError("boom")))
-        app = _app(state=SimpleNamespace(knowledge_store=store), knowledge_pipeline=pipeline)
-        await h._handle_to_knowledge(_mk("POST", "k", app=app, match={"id": cid}))
-        await _drain_bg_tasks(app)
-        statuses = [c.args[0] for c in store.db.execute.call_args_list]
-        assert any("'error'" in s for s in statuses)
+        (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
+        gateway.knowledge_status = refused
+        gateway.knowledge_body = {"error": "file too large (max 1 MB)"}
+        resp = await h._handle_to_knowledge(_mk("POST", "k", app=_app(), match={"id": cid}))
+        assert resp.status == answered
+        assert _body(resp)["error"] == "file too large (max 1 MB)"
+        assert storage.knowledge_source_id(cid) is None
 
+    @pytest.mark.asyncio
+    async def test_an_unreachable_gateway_is_a_503(
+        self, _isolate: Path, gateway, monkeypatch: pytest.MonkeyPatch
+    ):
+        cid = _campaign()
+        (h._campaign_dir(cid) / "FINDINGS.md").write_text("findings")
 
-async def _drain_bg_tasks(app: web.Application) -> None:
-    # The ingestion tasks are held by the handlers module, not by the gateway's
-    # (frozen) application; *app* stays in the signature for the call sites.
-    del app
-    tasks = list(h._bg_tasks)
-    if tasks:
-        # Lost-run ceiling: a hung background task fails the test by name instead of hanging the run.
-        _done, pending = await asyncio.wait(tasks, timeout=30)
-        assert not pending, f"background tasks still pending after 30 s: {pending!r}"
-        for task in tasks:
-            # Retrieve each outcome so asyncio does not log it; failures stay the handler's own concern, as before.
-            if not task.cancelled():
-                task.exception()
+        async def _upload(_name: str, _content: str):
+            raise _gateway_api.GatewayUnavailable("the gateway could not be reached")
+
+        monkeypatch.setattr(_gateway_api, "upload_knowledge", _upload)
+        resp = await h._handle_to_knowledge(_mk("POST", "k", app=_app(), match={"id": cid}))
+        assert resp.status == 503
+        assert "could not be reached" in _body(resp)["error"]
+        assert storage.knowledge_source_id(cid) is None
 
 
 # --- assorted helpers -----------------------------------------------------
@@ -619,109 +732,96 @@ async def _drain_bg_tasks(app: web.Application) -> None:
 class TestAssortedHelpers:
     @pytest.mark.asyncio
     async def test_launch_loop_of_an_unknown_campaign_stops_after_the_row_lookup(
-        self, _isolate: Path, nudges: AutoNudgeService
+        self, _isolate: Path, worker: SimpleNamespace
     ):
         _campaign()  # create the schema
-        state = SimpleNamespace(get_or_create_slot=MagicMock())
-        await h._launch_loop(_mk("PATCH", "x", app=_app(state=state)), "deadbeef")
-        state.get_or_create_slot.assert_not_called()
-        assert nudges.list_all() == []
+        await h._launch_loop(_mk("PATCH", "x", app=_app(state=worker.state)), "deadbeef")
+        assert worker.slots.opened == []
+        assert worker.slots.arms == []
+        assert worker.service.list_all() == []
         assert not (h._campaign_dir("deadbeef") / "brief.md").exists()
 
     @pytest.mark.asyncio
-    async def test_launch_loop_arms_the_worker_without_a_conversation_log(
-        self, _isolate: Path, monkeypatch: pytest.MonkeyPatch
+    async def test_launch_loop_arms_the_worker_under_the_apps_own_key(
+        self, _isolate: Path, worker: SimpleNamespace
     ):
         cid = _campaign(name="Rate limiting study")
-        slot = SimpleNamespace(key=f"research-{cid}", title="", _titled=False, _trust=False)
-        state = SimpleNamespace(
-            get_or_create_slot=MagicMock(return_value=slot),
-            push_slot_title=MagicMock(),
-            push_slots_update=MagicMock(),
-            conversation_log=None,
-        )
-        svc = SimpleNamespace(add=AsyncMock(), get_by_slot=MagicMock(return_value=None))
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
-        await h._launch_loop(_mk("PATCH", "x", app=_app(state=state)), cid)
+        await h._launch_loop(_mk("PATCH", "x", app=_app(state=worker.state)), cid)
+        key = f"auto-research-{cid}"
+        slot = worker.state.get_slot(key)
+        assert slot is not None
+        assert worker.slots.opened == [
+            {"key": key, "model": "", "agent": "kirocrew-research", "hidden": False}
+        ]
         assert slot.title == "Rate limiting study"
         assert slot._titled is True
-        assert slot._trust is True
-        state.push_slot_title.assert_called_once()
-        svc.add.assert_awaited_once()
-        assert svc.add.await_args.kwargs["slot_key"] == slot.key
-
-    @pytest.mark.asyncio
-    async def test_suspend_deactivates_research_loops_and_clears_trust(
-        self, _isolate: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        research = SimpleNamespace(id="l1", slot_key="research-a1b2c3d4", active=True)
-        other = SimpleNamespace(id="l2", slot_key="chat-1", active=True)
-        svc = SimpleNamespace(
-            list_all=MagicMock(return_value=[research, other]), update=AsyncMock()
-        )
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
-        slot = SimpleNamespace(_trust=True)
-        await h._suspend_research_loops_while_disabled(
-            SimpleNamespace(_slots={"research-a1b2c3d4": slot})
-        )
-        svc.update.assert_awaited_once_with("l1", active=False)
-        assert slot._trust is False
-
-    @pytest.mark.asyncio
-    async def test_suspend_tolerates_a_failing_deactivation(
-        self, _isolate: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ):
-        loop = SimpleNamespace(id="l1", slot_key="research-a1b2c3d4", active=True)
-        svc = SimpleNamespace(
-            list_all=MagicMock(return_value=[loop]), update=AsyncMock(side_effect=RuntimeError("x"))
-        )
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
-        slot = SimpleNamespace(_trust=True)
-        with caplog.at_level("WARNING", logger=LOGGER_NAME):
-            await h._suspend_research_loops_while_disabled(
-                SimpleNamespace(_slots={"research-a1b2c3d4": slot})
-            )
-        svc.update.assert_awaited_once()
-        messages = [r.getMessage() for r in caplog.records if r.name == LOGGER_NAME]
-        assert messages == ["auto_research: could not deactivate loop l1 on disable"]
-        # A failed deactivation still revokes the slot's standing trust.
-        assert slot._trust is False
-
-    @pytest.mark.asyncio
-    async def test_suspend_without_a_service_is_a_no_op(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: None)
-        await h._suspend_research_loops_while_disabled(None)
+        assert worker.state.title_pushes == [(key, "Rate limiting study")]
+        assert [name for name, _ttl in worker.grants.holds_made] == [f"campaign-{cid}"]
+        assert [arm["slot_key"] for arm in worker.slots.arms] == [key]
+        assert worker.view.get_by_slot(key) is not None
+        assert storage.worker_slot_key(cid) == key
 
     @pytest.mark.asyncio
     async def test_stop_loop_without_a_service_or_loop_is_a_no_op(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+        self, _isolate: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        await h._stop_loop("a1b2c3d4", remove=True)  # no autonudge at all
-        svc = AutoNudgeService(base_dir=tmp_path / "autonudge")
-        await svc.start()
-        try:
-            other = await svc.add(slot_key="research-0badc0de", message="other", idle_secs=60)
-            monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
-            await h._stop_loop("a1b2c3d4", remove=True)
-            # The campaign has no loop, so another campaign's loop is left running.
-            assert svc.list_all() == [other]
-            assert other.active is True
-        finally:
-            svc.stop()
+        await h._stop_loop("a1b2c3d4", remove=True)  # no AutoNudge at all
+        slots, _grants, service = bound_seams()
+        state = FakeState()
+        other_slot = worker_slot(state, "0badc0de")
+        other = await service.add(slot_key=other_slot.key, message="other", idle_secs=60)
+        view = slots.nudges(state)
+        monkeypatch.setattr(h, "_autonudge_instance", lambda *_: view)
+        await h._stop_loop("a1b2c3d4", remove=True)
+        # The campaign has no loop, so another campaign's loop is left running.
+        assert service.list_all() == [other]
+        assert other.active is True
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("remove", [True, False], ids=["remove", "pause"])
-    async def test_stop_loop_removes_or_deactivates(
-        self, remove: bool, nudges: AutoNudgeService, tmp_path: Path
-    ):
-        loop = await nudges.add(slot_key="research-a1b2c3d4", message="run", idle_secs=60)
+    async def test_stop_loop_removes_or_pauses(self, remove: bool, worker: SimpleNamespace):
+        slot = worker_slot(worker.state, "a1b2c3d4")
+        loop = await worker.service.add(slot_key=slot.key, message="run", idle_secs=60)
         await h._stop_loop("a1b2c3d4", remove=remove, stop_reason="campaign_stopped")
         if remove:
-            assert nudges.get_by_slot("research-a1b2c3d4") is None
-            assert _stop_reasons(tmp_path) == ["campaign_stopped"]
+            assert worker.service.get_by_slot(slot.key) is None
+            assert worker.service.removed == [(loop.id, "campaign_stopped")]
         else:
-            assert nudges.get_by_slot("research-a1b2c3d4") is loop
+            assert worker.service.get_by_slot(slot.key) is loop
             assert loop.active is False
+            # A plain pause, which the gateway records as ``manual`` and lets the
+            # app revive.
+            assert loop.stopped_reason == "manual"
+            assert worker.view.updates == [(loop.id, False, None)]
+
+    @pytest.mark.asyncio
+    async def test_a_pause_without_loop_control_removes_the_loop(
+        self, _isolate: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A gateway whose view has no ``update`` cannot pause: the loop is removed
+        rather than left nudging, and the next Resume arms a new one."""
+        slots, _grants, service = bound_seams()
+        slots.loop_control = False
+        state = FakeState()
+        slot = worker_slot(state, "a1b2c3d4")
+        loop = await service.add(slot_key=slot.key, message="run", idle_secs=60)
+        view = slots.nudges(state)
+        assert not hasattr(view, "update")
+        monkeypatch.setattr(h, "_autonudge_instance", lambda *_: view)
+        await h._stop_loop("a1b2c3d4", remove=False)
+        assert service.get_by_slot(slot.key) is None
+        assert service.removed == [(loop.id, "")]
+
+    @pytest.mark.asyncio
+    async def test_stop_loop_finds_a_campaigns_legacy_worker(self, worker: SimpleNamespace):
+        """A campaign whose worker the built-in opened keeps ``research-<cid>``,
+        recorded on its row; the stop reaches that loop."""
+        cid = _campaign()
+        slot = worker_slot(worker.state, cid, legacy=True)
+        storage.record_worker_slot_key(cid, slot.key)
+        loop = await worker.service.add(slot_key=slot.key, message="run", idle_secs=60)
+        await h._stop_loop(cid, remove=True, stop_reason="campaign_deleted")
+        assert worker.service.removed == [(loop.id, "campaign_deleted")]
 
     def test_audit_without_the_sel_module_is_a_no_op(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -997,16 +1097,14 @@ class TestMalformedBodies:
         assert _status(cid) == h.CampaignStatus.RUNNING
 
     @pytest.mark.asyncio
-    async def test_to_artifact_of_an_orphaned_findings_dir_is_a_404(self, _isolate: Path):
+    async def test_to_artifact_of_an_orphaned_findings_dir_is_a_404(
+        self, _isolate: Path, gateway
+    ):
         _campaign()  # create the schema
         (h._campaign_dir("deadbeef") / "FINDINGS.md").write_text("orphan")
-        store = MagicMock()
-        with mock.patch.object(h, "ArtifactStore", return_value=store):
-            resp = await h._handle_to_artifact(
-                _mk("POST", "a", app=_app(), match={"id": "deadbeef"})
-            )
+        resp = await h._handle_to_artifact(_mk("POST", "a", app=_app(), match={"id": "deadbeef"}))
         assert resp.status == 404
-        store.create.assert_not_called()
+        assert gateway.requests == []
 
 
 class TestEmergentExploration:

@@ -9,9 +9,10 @@
   throwaway directory BEFORE anything imports it, and again per test, so no test
   reads or writes the operator's real ``~/.kiro/crew``.
 * Every test runs with a context bound the way ``register_routes`` binds the
-  gateway's: the host's own scrubber and audit sink, and a data directory under
-  the test's ``tmp_path``. A test that models a gateway without one of them
-  replaces it.
+  gateway's: the host's own scrubber and audit sink, a data directory under the
+  test's ``tmp_path``, and stand-ins for the worker's chat slot, grant and
+  one-shot seams (``host_seam_fakes.py``). A test that models a gateway without
+  one of them replaces it.
 """
 
 from __future__ import annotations
@@ -65,38 +66,22 @@ def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return home
 
 
-class _InertLLMPool:
-    """What ``on_startup`` builds in a test instead of the host's ``LLMPool``.
-
-    The real pool spawns a model process on first use; no test may. ``send``
-    answers ``""``, the empty reply every caller already falls back on.
-    """
-
-    def __init__(self, *args, **kwargs) -> None:
-        self.closed = False
-
-    async def send(self, prompt: str, timeout: float = 0) -> str:
-        return ""
-
-    async def shutdown(self) -> None:
-        self.closed = True
-
-
-@pytest.fixture(autouse=True)
-def _no_real_llm_pool(monkeypatch: pytest.MonkeyPatch) -> None:
-    from backend import handlers
-
-    monkeypatch.setattr(handlers, "LLMPool", _InertLLMPool)
-    monkeypatch.setattr(handlers, "_grill_llm_pool", None)
-
-
 @pytest.fixture(autouse=True)
 def bound_ctx(_isolated_home: Path):
-    """The context ``register_routes`` would bind, for every test."""
+    """The context ``register_routes`` would bind, for every test.
+
+    Its ``turns`` is an inert one-shot (``FakeTurns``) answering ``""``, the empty
+    reply every caller already falls back on, so no test starts a model process.
+    """
     from backend import _host
+    from backend.campaign import agent_mode
     from harness import make_ctx
 
     ctx = make_ctx(_isolated_home)
     _host.bind(ctx)
+    agent_mode.forget_worker_grants()
+    with _host._missing_lock:
+        _host._missing.clear()
     yield ctx
+    agent_mode.forget_worker_grants()
     _host.unbind()

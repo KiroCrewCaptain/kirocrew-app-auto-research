@@ -3,7 +3,9 @@
 Campaign validate, create, list and get; the start, stop, resume and fork actions with
 their 409, 400 and 404 replies; nudges and questions; the knowledge and artifact routes;
 the redacted grill-tree read; the 401 auth refusal; and two watchdog-settlement races
-that run through the resume route. ``test_auto_research.py`` heads the suite and lists its parts.
+that run through the resume route. The worker's chat slot, loop and grant are
+``host_seam_fakes.py``'s, and the two gateway routes the exports call are a
+``FakeGateway``. ``test_auto_research.py`` heads the suite and lists its parts.
 """
 
 from __future__ import annotations
@@ -12,11 +14,12 @@ import asyncio
 import json
 import threading
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+import pytest_asyncio
 from auto_research_helpers import isolate_fixture  # noqa: F401 - fixture
+from host_seam_fakes import STOP_REASONS, FakeGateway, FakeState, bound_seams, worker_slot
 from synthetic_credentials_helpers import github_classic
 
 from backend.handlers import (
@@ -31,6 +34,16 @@ from kiro_crew.testing.wait import async_wait_until, default_timeout
 # An AWS key ID is an Identifier with the host's structured detectors on, so the
 # credential these tests expect to be redacted is a GitHub token.
 SECRET = github_classic(seed=12)
+#: The gateway's stop reason for a worker that ended its own loop.
+STOP_DIRECTIVE = STOP_REASONS["stop_directive"]
+
+
+@pytest_asyncio.fixture
+async def gateway(bound_ctx):
+    """The two declared host routes on a loopback server, bound to the context."""
+    async with FakeGateway() as gw:
+        gw.bind(bound_ctx)
+        yield gw
 
 # --- HTTP Handler tests ---
 
@@ -58,6 +71,9 @@ class TestHTTPHandlers:
             ),
         ):
             a = web.Application(middlewares=[_inject_user])
+            # The dashboard state the gateway hands every route, which the worker's
+            # chat slot seam acts on.
+            a["state"] = FakeState()
             register_routes(a)
             yield a
 
@@ -318,14 +334,11 @@ class TestHTTPHandlers:
         from aiohttp.test_utils import TestClient, TestServer
 
         from backend import handlers as h
-        from kiro_crew.autonudge import AUTONUDGE_STOP_REASON, AutoNudgeService
 
-        svc = AutoNudgeService(base_dir=tmp_path / "autonudge")
-        await svc.start()
-        state = MagicMock()
-        state.conversation_log = None
-        app["state"] = state
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        slots, _grants, service = bound_seams()
+        state = app["state"]
+        view = slots.nudges(state)
+        monkeypatch.setattr(h, "_autonudge_instance", lambda *_: view)
         monkeypatch.setattr(h, "is_app_enabled", lambda _name: False)
         monkeypatch.setattr(
             h,
@@ -357,16 +370,10 @@ class TestHTTPHandlers:
             cid = campaign["id"]
             update_campaign_status(cid, CampaignStatus.RUNNING)
             observed_started_at = get_campaign(cid)["started_at"]
-            slot_key = f"research-{cid}"
-            slot = SimpleNamespace(key=slot_key)
-            state.get_or_create_slot.return_value = slot
-            state.get_slot.return_value = slot
-            old_loop = await svc.add(slot_key=slot_key, message="old run", idle_secs=60)
-            await svc.update(
-                old_loop.id,
-                active=False,
-                stopped_reason=AUTONUDGE_STOP_REASON,
-            )
+            slot = worker_slot(state, cid)
+            old_loop = await service.add(slot_key=slot.key, message="old run", idle_secs=60)
+            # The worker ended its own loop: the gateway's tombstone.
+            await service.update(old_loop.id, active=False, stopped_reason=STOP_DIRECTIVE)
 
             settlement = asyncio.create_task(
                 h._settle_campaign_from_watchdog(
@@ -375,7 +382,7 @@ class TestHTTPHandlers:
                     {},
                     {},
                     observed_started_at=observed_started_at,
-                    stopped_reason=AUTONUDGE_STOP_REASON,
+                    stopped_reason=STOP_DIRECTIVE,
                 )
             )
             await async_wait_until(
@@ -405,12 +412,12 @@ class TestHTTPHandlers:
             assert get_campaign(cid)["status"] == CampaignStatus.RUNNING
             status_payload = json.loads((h._campaign_dir(cid) / "status.json").read_text())
             assert status_payload["status"] == CampaignStatus.RUNNING
-            replacement = svc.get_by_slot(slot_key)
+            replacement = service.get_by_slot(slot.key)
             assert replacement is not None
             assert replacement.id != old_loop.id
+            assert replacement.active is True
         finally:
             release_terminal_sidecar.set()
-            svc.stop()
 
     @pytest.mark.asyncio
     async def test_stale_settlement_skips_replacement_run_effects(
@@ -418,7 +425,6 @@ class TestHTTPHandlers:
     ):
         """A watchdog observation cannot settle a later run generation."""
         from backend import handlers as h
-        from kiro_crew.autonudge import AutoNudgeService
 
         campaign = create_campaign(
             {
@@ -434,14 +440,16 @@ class TestHTTPHandlers:
         # flake-ok: two product time.time() run stamps compared for inequality, pre-existing shape, moved verbatim; tracked for a de-flake pass
         assert get_campaign(cid)["started_at"] != old_started_at
 
-        svc = AutoNudgeService(base_dir=_isolate / "autonudge")
-        await svc.start()
-        replacement = await svc.add(
-            slot_key=f"research-{cid}",
+        slots, _grants, service = bound_seams()
+        state = FakeState()
+        slot = worker_slot(state, cid)
+        replacement = await service.add(
+            slot_key=slot.key,
             message="replacement run",
             idle_secs=60,
         )
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        view = slots.nudges(state)
+        monkeypatch.setattr(h, "_autonudge_instance", lambda *_: view)
         verdict = MagicMock(side_effect=AssertionError("stale run was classified"))
         monkeypatch.setattr(h, "_stalled_campaign_verdict", verdict)
         events = []
@@ -449,23 +457,22 @@ class TestHTTPHandlers:
         last_counts = {cid: 1}
         last_ts = {cid: 2.0}
 
-        try:
-            await h._settle_campaign_from_watchdog(
-                cid,
-                [],
-                last_counts,
-                last_ts,
-                observed_started_at=old_started_at,
-            )
+        await h._settle_campaign_from_watchdog(
+            cid,
+            [],
+            last_counts,
+            last_ts,
+            observed_started_at=old_started_at,
+        )
 
-            assert get_campaign(cid)["status"] == CampaignStatus.RUNNING
-            assert svc.get_by_slot(f"research-{cid}") is replacement
-            assert last_counts == {cid: 1}
-            assert last_ts == {cid: 2.0}
-            assert events == []
-            verdict.assert_not_called()
-        finally:
-            svc.stop()
+        assert get_campaign(cid)["status"] == CampaignStatus.RUNNING
+        assert service.get_by_slot(slot.key) is replacement
+        assert replacement.active is True
+        assert view.updates == []
+        assert last_counts == {cid: 1}
+        assert last_ts == {cid: 2.0}
+        assert events == []
+        verdict.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_action_unknown(self, app, tmp_path: Path):
@@ -613,7 +620,7 @@ class TestHTTPHandlers:
                 assert "No findings" in (await r.json())["error"]
 
     @pytest.mark.asyncio
-    async def test_to_knowledge_no_pipeline(self, app, tmp_path: Path):
+    async def test_to_knowledge_without_a_gateway_to_call(self, app, tmp_path: Path):
         from aiohttp.test_utils import TestClient, TestServer
 
         from backend import handlers as h
@@ -630,33 +637,16 @@ class TestHTTPHandlers:
                 cid = (await r.json())["id"]
                 d = h._campaign_dir(cid)
                 (d / "FINDINGS.md").write_text("# Summary\nSomething.")
-                # No knowledge store/pipeline in test app → 503
+                # No gateway origin or app token on the context → 503
                 r = await c.post(f"/api/apps/auto-research/campaigns/{cid}/to-knowledge", json={})
                 assert r.status == 503
 
     @pytest.mark.asyncio
-    async def test_to_knowledge_redacts_before_ingest(self, app, tmp_path: Path):
+    async def test_to_knowledge_redacts_before_upload(self, app, tmp_path: Path, gateway):
         from aiohttp.test_utils import TestClient, TestServer
 
         from backend import handlers as h
 
-        # Mock knowledge store + pipeline so the handler reaches the ingest path.
-        added: dict = {}
-
-        class _FakeStore:
-            def __init__(self) -> None:
-                self.db = MagicMock()
-
-            def get_source_by_uri(self, uri):
-                return None
-
-            def add_source(self, *, name, source_type, uri, properties):
-                added["uri"] = uri
-                added["name"] = name
-                return "sid1"
-
-        app["state"] = SimpleNamespace(knowledge_store=_FakeStore())
-        app["knowledge_pipeline"] = SimpleNamespace(ingest_file=AsyncMock())
         with (
             patch("backend.handlers.DB_PATH", tmp_path / "t.db"),
             patch("backend.handlers.RESEARCH_DIR", tmp_path / "r"),
@@ -673,16 +663,47 @@ class TestHTTPHandlers:
                 )
                 r = await c.post(f"/api/apps/auto-research/campaigns/{cid}/to-knowledge", json={})
                 assert r.status == 201
-                # A sanitized copy is created and the raw credential is gone.
-                sanitized = d / "findings_for_knowledge.md"
-                assert sanitized.exists()
-                assert SECRET not in sanitized.read_text(encoding="utf-8")
-                # The source ingested is the sanitized file, never raw FINDINGS.md.
-                assert added["uri"] == str(sanitized.resolve())
+                assert await r.json() == {"id": "src-1", "status": "ingesting"}
+                # What reaches the library is the scrubbed findings, never the raw file.
+                (upload,) = gateway.of("ingest")
+                assert upload["field"] == "file"
+                assert upload["filename"] == f"research-lab-{cid}.md"
+                assert "Found key" in upload["content"]
+                assert SECRET not in upload["content"]
+                # A second add is refused from the recorded source.
+                r = await c.post(f"/api/apps/auto-research/campaigns/{cid}/to-knowledge", json={})
+                assert r.status == 409
+                assert len(gateway.of("ingest")) == 1
 
     @pytest.mark.asyncio
-    async def test_knowledge_status_unavailable(self, app, tmp_path: Path):
-        # No knowledge store in the test app -> graceful {in_library: false},
+    async def test_to_knowledge_budget_deferral_is_a_coded_429(
+        self, app, tmp_path: Path, gateway
+    ):
+        from aiohttp.test_utils import TestClient, TestServer
+
+        from backend import handlers as h
+
+        gateway.knowledge_status = 429
+        with (
+            patch("backend.handlers.DB_PATH", tmp_path / "t.db"),
+            patch("backend.handlers.RESEARCH_DIR", tmp_path / "r"),
+        ):
+            async with TestClient(TestServer(app)) as c:
+                r = await c.post(
+                    "/api/apps/auto-research/campaigns",
+                    json={"question": "How do teams handle rate limiting?", "sources": ["web"]},
+                )
+                cid = (await r.json())["id"]
+                (h._campaign_dir(cid) / "FINDINGS.md").write_text("# Summary\nSomething.")
+                r = await c.post(f"/api/apps/auto-research/campaigns/{cid}/to-knowledge", json={})
+                assert r.status == 429
+                assert (await r.json())["code"] == "import_budget_exceeded"
+                r = await c.get(f"/api/apps/auto-research/campaigns/{cid}/knowledge-status")
+                assert await r.json() == {"in_library": False}
+
+    @pytest.mark.asyncio
+    async def test_knowledge_status_without_a_gateway_is_false(self, app, tmp_path: Path):
+        # No source recorded and no gateway to call -> graceful {in_library: false},
         # never a 503 for a status probe.
         from aiohttp.test_utils import TestClient, TestServer
 
@@ -701,18 +722,11 @@ class TestHTTPHandlers:
                 assert (await r.json())["in_library"] is False
 
     @pytest.mark.asyncio
-    async def test_knowledge_status_true_and_false(self, app, tmp_path: Path):
+    async def test_knowledge_status_true_and_false(self, app, tmp_path: Path, gateway):
         from aiohttp.test_utils import TestClient, TestServer
 
         from backend import handlers as h
 
-        present = {"v": False}
-
-        class _FakeStore:
-            def get_source_by_uri(self, uri):
-                return {"id": "sid9"} if present["v"] else None
-
-        app["state"] = SimpleNamespace(knowledge_store=_FakeStore())
         with (
             patch("backend.handlers.DB_PATH", tmp_path / "t.db"),
             patch("backend.handlers.RESEARCH_DIR", tmp_path / "r"),
@@ -726,43 +740,28 @@ class TestHTTPHandlers:
                 # Not yet in the library.
                 r = await c.get(f"/api/apps/auto-research/campaigns/{cid}/knowledge-status")
                 assert (await r.json()) == {"in_library": False}
-                # Now the dedup key resolves to an existing source.
-                present["v"] = True
+                # The probe asks nothing of the gateway: it answers from the record.
+                assert gateway.requests == []
+                (h._campaign_dir(cid) / "FINDINGS.md").write_text("# Summary\nSomething.")
+                await c.post(f"/api/apps/auto-research/campaigns/{cid}/to-knowledge", json={})
                 r = await c.get(f"/api/apps/auto-research/campaigns/{cid}/knowledge-status")
                 body = await r.json()
                 assert body["in_library"] is True
-                assert body["source_id"] == "sid9"
-                # The probe must not write the sanitized file as a side effect.
-                assert not (h._campaign_dir(cid) / "findings_for_knowledge.md").exists()
+                assert body["source_id"] == "src-1"
+                assert len(gateway.requests) == 1
 
     @pytest.mark.asyncio
-    async def test_to_artifact(self, app, tmp_path: Path):
-        # Fallback path: when the LLM pool errors, the mechanical render is used
-        # (HTML-escaped + redacted). Patch LLMPool so the startup hook creates a
-        # pool whose send() raises, deterministically exercising the fallback.
+    async def test_to_artifact(self, app, tmp_path: Path, gateway, bound_ctx):
+        # Fallback path: when the one-shot model call errors, the mechanical render
+        # is used (HTML-escaped + redacted).
         from aiohttp.test_utils import TestClient, TestServer
 
         from backend import handlers as h
-        from kiro_crew.artifacts import ArtifactStore
 
-        class _RaisingPool:
-            async def send(self, *a: object, **k: object) -> str:
-                raise RuntimeError("no llm in test")
-
-            async def shutdown(self) -> None:
-                pass
-
+        bound_ctx.turns.reply = RuntimeError("no model in test")
         with (
             patch("backend.handlers.DB_PATH", tmp_path / "t.db"),
             patch("backend.handlers.RESEARCH_DIR", tmp_path / "r"),
-            patch(
-                "backend.handlers.LLMPool",
-                lambda *a, **k: _RaisingPool(),
-            ),
-            patch(
-                "backend.handlers.ArtifactStore",
-                return_value=ArtifactStore(root=tmp_path / "artifacts"),
-            ),
         ):
             async with TestClient(TestServer(app)) as c:
                 r = await c.post(
@@ -788,48 +787,32 @@ class TestHTTPHandlers:
                 body = await r.json()
                 assert "slug" in body
                 assert body["slug"]
-                # The stored artifact must not contain the raw credential.
-                art = ArtifactStore(root=tmp_path / "artifacts").get(body["slug"])
-                content = art.content or ""
+                # The saved artifact must not contain the raw credential.
+                content = gateway.artifacts[body["slug"]]["content"]
                 assert SECRET not in content
                 # The malicious origin must be HTML-escaped, not raw.
                 assert "<script>alert(1)</script>" not in content
                 assert "&lt;script&gt;" in content
 
     @pytest.mark.asyncio
-    async def test_to_artifact_llm_authored(self, app, tmp_path: Path):
-        # When the LLM pool is available, the report is LLM-authored (and the
-        # ```html code fence the model adds is stripped). Credentials are still
-        # redacted on this path.
+    async def test_to_artifact_llm_authored(self, app, tmp_path: Path, gateway, bound_ctx):
+        # When the one-shot answers, the report is LLM-authored (and the ```html
+        # code fence the model adds is stripped). Credentials are still redacted
+        # on this path.
         from aiohttp.test_utils import TestClient, TestServer
 
         from backend import handlers as h
-        from kiro_crew.artifacts import ArtifactStore
 
-        class _FakePool:
-            async def send(self, prompt: str, timeout: float = 0) -> str:
-                # Include a credential in the LLM's own output so the redaction
-                # step on this path is actually exercised (not vacuously true).
-                return (
-                    "```html\n<!DOCTYPE html><html><body><h1>Nice Report</h1>"
-                    f"<p>Found aws_secret={SECRET}</p>"
-                    "</body></html>\n```"
-                )
-
-            async def shutdown(self) -> None:
-                pass
-
+        # Include a credential in the model's own output so the redaction step
+        # on this path is actually exercised (not vacuously true).
+        bound_ctx.turns.reply = (
+            "```html\n<!DOCTYPE html><html><body><h1>Nice Report</h1>"
+            f"<p>Found aws_secret={SECRET}</p>"
+            "</body></html>\n```"
+        )
         with (
             patch("backend.handlers.DB_PATH", tmp_path / "t.db"),
             patch("backend.handlers.RESEARCH_DIR", tmp_path / "r"),
-            patch(
-                "backend.handlers.LLMPool",
-                lambda *a, **k: _FakePool(),
-            ),
-            patch(
-                "backend.handlers.ArtifactStore",
-                return_value=ArtifactStore(root=tmp_path / "artifacts"),
-            ),
         ):
             async with TestClient(TestServer(app)) as c:
                 r = await c.post(
@@ -842,39 +825,24 @@ class TestHTTPHandlers:
                 r = await c.post(f"/api/apps/auto-research/campaigns/{cid}/to-artifact", json={})
                 assert r.status == 201
                 slug = (await r.json())["slug"]
-                content = ArtifactStore(root=tmp_path / "artifacts").get(slug).content or ""
+                content = gateway.artifacts[slug]["content"]
                 assert "Nice Report" in content  # LLM-authored HTML was used
                 assert "```" not in content  # code fence stripped
                 assert SECRET not in content  # still redacted
+                (call,) = bound_ctx.turns.calls
+                assert call["label"] == "report"
 
     @pytest.mark.asyncio
-    async def test_to_artifact_reuse_regenerates(self, app, tmp_path: Path):
+    async def test_to_artifact_reuse_regenerates(self, app, tmp_path: Path, gateway):
         # Repeated exports update ONE artifact (a new version) instead of
         # spawning a duplicate on every click; the persisted slug is reused.
         from aiohttp.test_utils import TestClient, TestServer
 
         from backend import handlers as h
-        from kiro_crew.artifacts import ArtifactStore
-
-        store = ArtifactStore(root=tmp_path / "artifacts")
-
-        class _RaisingPool:
-            async def send(self, *a: object, **k: object) -> str:
-                raise RuntimeError("no llm in test")
-
-            async def shutdown(self) -> None:
-                pass
 
         with (
             patch("backend.handlers.DB_PATH", tmp_path / "t.db"),
             patch("backend.handlers.RESEARCH_DIR", tmp_path / "r"),
-            patch(
-                "backend.handlers.LLMPool",
-                lambda *a, **k: _RaisingPool(),
-            ),
-            patch(
-                "backend.handlers.ArtifactStore", return_value=store
-            ),
         ):
             async with TestClient(TestServer(app)) as c:
                 cr = await c.post(
@@ -896,36 +864,20 @@ class TestHTTPHandlers:
                 b2 = await r2.json()
                 assert b2["regenerated"] is True
                 assert b2["slug"] == slug  # reused, not a duplicate
-                art = store.get(slug)
-                assert art.version >= 2  # regeneration bumped the version
-                assert "Finding two, updated." in (art.content or "")
+                art = gateway.artifacts[slug]
+                assert art["version"] >= 2  # regeneration bumped the version
+                assert "Finding two, updated." in (art["content"] or "")
+                assert len(gateway.artifacts) == 1
 
     @pytest.mark.asyncio
-    async def test_report_status(self, app, tmp_path: Path):
+    async def test_report_status(self, app, tmp_path: Path, gateway):
         from aiohttp.test_utils import TestClient, TestServer
 
         from backend import handlers as h
-        from kiro_crew.artifacts import ArtifactStore
-
-        store = ArtifactStore(root=tmp_path / "artifacts")
-
-        class _RaisingPool:
-            async def send(self, *a: object, **k: object) -> str:
-                raise RuntimeError("no llm in test")
-
-            async def shutdown(self) -> None:
-                pass
 
         with (
             patch("backend.handlers.DB_PATH", tmp_path / "t.db"),
             patch("backend.handlers.RESEARCH_DIR", tmp_path / "r"),
-            patch(
-                "backend.handlers.LLMPool",
-                lambda *a, **k: _RaisingPool(),
-            ),
-            patch(
-                "backend.handlers.ArtifactStore", return_value=store
-            ),
         ):
             async with TestClient(TestServer(app)) as c:
                 cr = await c.post(
@@ -943,9 +895,13 @@ class TestHTTPHandlers:
                 slug = (await er.json())["slug"]
                 r = await c.get(f"/api/apps/auto-research/campaigns/{cid}/report-status")
                 assert (await r.json())["slug"] == slug
+                # Deleted in the library: no dead link is offered.
+                del gateway.artifacts[slug]
+                r = await c.get(f"/api/apps/auto-research/campaigns/{cid}/report-status")
+                assert (await r.json())["slug"] is None
 
     @pytest.mark.asyncio
-    async def test_to_artifact_no_findings(self, app, tmp_path: Path):
+    async def test_to_artifact_no_findings(self, app, tmp_path: Path, gateway):
         from aiohttp.test_utils import TestClient, TestServer
 
         with (

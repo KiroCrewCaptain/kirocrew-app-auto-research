@@ -4,18 +4,15 @@ The campaign engine lives in ``campaign/``; its package docstring names the
 owner of each concern. This module keeps what is HTTP: auth, request parsing,
 the status and JSON each route answers with, the ``backend.hooks`` entry points
 (``register_routes``, ``on_startup``, ``on_shutdown``). The state those three
-share (the watchdog task, the grill's LLM pool, the ingestion tasks) lives in
-``_runtime``, because the gateway executes this module once per hook entry. Every other name it defined, and every host collaborator a component
-binds (resolved through ``_host``), still resolves as ``handlers.<name>``:
-reads, writes and deletes are forwarded to the component that binds the name,
-so a patch applied through this module is the one every caller sees. Two
-exceptions:
-
-* ``LLMPool`` stays this module's own binding, because ``on_startup`` builds
-  the grill's LLM pool from it; ``handlers.LLMPool`` is not forwarded.
-* ``CampaignStatus``, the status value type, is the one name components import
-  by name. ``handlers.CampaignStatus`` forwards to ``storage``, so a patch of it
-  misses the copies the other components bound at import.
+share (the watchdog task) lives in ``_runtime``, because the gateway executes
+this module once per hook entry. Every other name it defined, and every host
+collaborator a component binds (resolved through ``_host``), still resolves as
+``handlers.<name>``: reads, writes and deletes are forwarded to the component
+that binds the name, so a patch applied through this module is the one every
+caller sees. One exception: ``CampaignStatus``, the status value type, is the
+one name components import by name. ``handlers.CampaignStatus`` forwards to
+``storage``, so a patch of it misses the copies the other components bound at
+import.
 """
 
 from __future__ import annotations
@@ -31,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
+from . import _gateway_api
 from .campaign import (
     LOGGER_NAME,
     agent_mode,
@@ -42,8 +40,8 @@ from .campaign import (
     watchdog,
     workflow_mode,
 )
-from . import _host, _runtime, seams
-from ._host import LLMPool, Route
+from . import _host, _runtime
+from ._host import Route
 
 if TYPE_CHECKING:  # each forwarded name, typed from its owner; bound for mypy only
     from .campaign.agent_mode import (  # noqa: F401
@@ -52,7 +50,6 @@ if TYPE_CHECKING:  # each forwarded name, typed from its owner; bound for mypy o
         _WORKER_DONE_FILENAME,
         _WORKER_DONE_MAX_BYTES,
         AUTO_RESEARCH_APP,
-        AUTONUDGE_STOP_REASON,
         _autonudge_instance,
         _clear_worker_done_marker,
         _launch_loop,
@@ -63,7 +60,7 @@ if TYPE_CHECKING:  # each forwarded name, typed from its owner; bound for mypy o
         _stop_loop,
         is_link_or_junction,
         research_slot_key,
-        slot_history_key,
+        stop_directive_reason,
         unlink_link_or_junction,
     )
     from .campaign.exploration import (  # noqa: F401
@@ -118,11 +115,7 @@ if TYPE_CHECKING:  # each forwarded name, typed from its owner; bound for mypy o
         validate_campaign,
     )
     from .campaign.publication import (  # noqa: F401
-        _HAS_ARTIFACTS,
         _REPORT_TIMEOUT,
-        ArtifactNotFoundError,
-        ArtifactStore,
-        ImportChunkBudgetError,
         _brief_publish_lock,
         _brief_publish_locks,
         _brief_publish_locks_guard,
@@ -191,14 +184,12 @@ if TYPE_CHECKING:  # each forwarded name, typed from its owner; bound for mypy o
         _settle_campaign_from_watchdog,
         _should_pause_for_question,
         _stalled_campaign_verdict,
-        _suspend_research_loops_while_disabled,
         _unresponsive_deadline,
         _watchdog_loop,
         check_stagnation,
         is_app_enabled,
-        is_research_slot_key,
     )
-    from ._runtime import _bg_tasks, _grill_llm_pool, _watchdog_task  # noqa: F401
+    from ._runtime import _watchdog_task  # noqa: F401
     from .campaign.workflow_mode import (  # noqa: F401
         _WORKFLOW_RUN_FILE,
         RESEARCH_WORKFLOW_SOURCE,
@@ -306,10 +297,6 @@ _EXPORTS: dict[str, str] = {
     "_guarded_transition": _LIFECYCLE,
     "_campaign_run_has_status": _LIFECYCLE,
     "_campaign_run_is_current": _LIFECYCLE,
-    "ArtifactNotFoundError": _PUBLICATION,
-    "ArtifactStore": _PUBLICATION,
-    "_HAS_ARTIFACTS": _PUBLICATION,
-    "ImportChunkBudgetError": _PUBLICATION,
     "_brief_publish_locks": _PUBLICATION,
     "_brief_publish_locks_guard": _PUBLICATION,
     "_brief_publish_lock": _PUBLICATION,
@@ -329,7 +316,6 @@ _EXPORTS: dict[str, str] = {
     "_enter_finalize": _EXPLORATION,
     "_advance_exploration": _EXPLORATION,
     "_autonudge_instance": _AGENT_MODE,
-    "slot_history_key": _AGENT_MODE,
     "_RESEARCH_AGENT": _AGENT_MODE,
     "_RESEARCH_NUDGE": _AGENT_MODE,
     "_WORKER_DONE_FILENAME": _AGENT_MODE,
@@ -341,7 +327,7 @@ _EXPORTS: dict[str, str] = {
     "_stop_loop": _AGENT_MODE,
     "_persist_new_cycle_bookkeeping": _AGENT_MODE,
     "_record_new_cycle_from_watchdog": _AGENT_MODE,
-    "AUTONUDGE_STOP_REASON": _AGENT_MODE,
+    "stop_directive_reason": _AGENT_MODE,
     "RESEARCH_WORKFLOW_SOURCE": _WORKFLOW_MODE,
     "build_workflow_args": _WORKFLOW_MODE,
     "_WORKFLOW_RUN_FILE": _WORKFLOW_MODE,
@@ -352,7 +338,6 @@ _EXPORTS: dict[str, str] = {
     "_stop_workflow": _WORKFLOW_MODE,
     "_poll_workflow_campaign": _WORKFLOW_MODE,
     "is_app_enabled": _WATCHDOG,
-    "is_research_slot_key": _WATCHDOG,
     "POLL_INTERVAL": _WATCHDOG,
     "_TERMINAL_LOOP_REMOVAL_ATTEMPTS": _WATCHDOG,
     "_FIRST_CYCLE_GRACE_SECS": _WATCHDOG,
@@ -360,7 +345,6 @@ _EXPORTS: dict[str, str] = {
     "_unresponsive_deadline": _WATCHDOG,
     "check_stagnation": _WATCHDOG,
     "_should_pause_for_question": _WATCHDOG,
-    "_suspend_research_loops_while_disabled": _WATCHDOG,
     "_expire_trust": _WATCHDOG,
     "_stalled_campaign_verdict": _WATCHDOG,
     "_settle_campaign_from_watchdog": _WATCHDOG,
@@ -376,8 +360,6 @@ _EXPORTS: dict[str, str] = {
     "_parse_grill_nodes": _GRILL,
     "_grill_expand_children": _GRILL,
     "_watchdog_task": _RUNTIME,
-    "_grill_llm_pool": _RUNTIME,
-    "_bg_tasks": _RUNTIME,
 }
 
 
@@ -439,8 +421,6 @@ class _ReExportModule(ModuleType):
             super().__delattr__(name)
 
 
-
-
 def _require_auth(request: web.Request) -> web.Response | None:
     """Defense-in-depth auth check. Returns 401 response if unauthorized, None if OK.
 
@@ -468,15 +448,15 @@ def string_field_error(field: str, value: object) -> web.Response | None:
     )
 
 
-def _llm_pool(request: web.Request) -> Any | None:
-    """The grill's and the report's LLM pool: the one ``on_startup`` built, if any.
+def _llm_pool(request: web.Request, label: str) -> Any | None:
+    """The grill's and the report's model call: a one-shot on ``ctx.turns``, or ``None``.
 
-    A handler driven directly (a test, or a gateway that ran no startup hook)
-    may carry one on its application under the built-in's key instead.
+    Each call is a tool-less ``kirocrew-lite`` turn on a throwaway session, charged
+    to the person whose click it answers (``on_behalf_of``). ``None`` when this Kiro
+    Crew runs no one-shot for the app; the grill then reports "unavailable" and the
+    report falls back to a mechanical render.
     """
-    if _runtime._grill_llm_pool is not None:
-        return _runtime._grill_llm_pool
-    return request.app.get("auto_research_llm_pool")
+    return _host.oneshot(label, request)
 
 
 async def _read_json_body(request: web.Request):
@@ -537,7 +517,7 @@ async def _handle_grill_expand(request: web.Request) -> web.Response:
         if depth >= grill._MAX_GRILL_DEPTH:
             return web.json_response({"nodes": [], "reason": "max_depth"})
     lifecycle._audit("grill_expand", "*")
-    pool = _llm_pool(request)
+    pool = _llm_pool(request, "grill")
     raw = await grill._grill_expand_children(pool, question, tree, node_id)
     nodes = grill._child_nodes(raw, node_id)
     return web.json_response(untrusted._redact_finding({"nodes": nodes}))
@@ -558,25 +538,31 @@ async def _handle_create(request: web.Request) -> web.Response:
     return web.json_response(result, status=201)
 
 
-def _worker_model_state(request: web.Request, campaign: dict) -> dict:
+def _worker_model_state(
+    request: web.Request, campaign: dict, worker_keys: dict[str, str | None] | None = None
+) -> dict:
     """Copy the worker slot's model verdict onto one campaign payload.
 
-    The withhold verdict and the served model live on the live worker slot
-    (``research-<cid>``), not in the campaign row, so the Research Lab page
-    could never see that a picked model fell back. ``model_withheld`` is the
-    slot's own answer (true = the account cannot run the pick, false = it can,
-    null = not known); ``served_model`` is what the session resolved to ("" =
-    not known). Both are null/"" when no worker slot exists. DISPLAY only,
-    like the slots payload they mirror: never a write source.
+    The withhold verdict and the served model live on the live worker slot, not
+    in the campaign row, so the Research Lab page could never see that a picked
+    model fell back. ``model_withheld`` is the slot's own answer (true = the
+    account cannot run the pick, false = it can, null = not known);
+    ``served_model`` is what the session resolved to ("" = not known). Both are
+    null/"" when no worker slot exists. DISPLAY only, like the sidebar row they
+    mirror: never a write source. The slot is the one ``ctx.chat_slots.get``
+    answers, only when it is this app's; *worker_keys* maps a campaign id to the
+    worker key recorded on its row.
     """
     withheld: bool | None = None
     served = ""
+    slots = _host.chat_slots()
     state = request.app.get("state")
     cid = campaign.get("id")
-    if state is not None and hasattr(state, "get_slot") and isinstance(cid, str):
+    if slots is not None and state is not None and isinstance(cid, str):
+        recorded = (worker_keys or {}).get(cid)
         try:
-            slot = state.get_slot(agent_mode.research_slot_key(cid))
-        except ValueError:
+            slot = slots.get(state, agent_mode.worker_keys(cid, recorded)[0]) if recorded else None
+        except (ValueError, PermissionError):
             slot = None
         if slot is not None:
             withheld = getattr(slot, "model_withheld", None)
@@ -592,7 +578,8 @@ async def _handle_list(request: web.Request) -> web.Response:
     lifecycle._audit("campaign_list", "*")
     loop = asyncio.get_running_loop()
     campaigns = await loop.run_in_executor(None, storage.list_campaigns)
-    return web.json_response([_worker_model_state(request, c) for c in campaigns])
+    keys = await asyncio.to_thread(storage.worker_slot_keys)
+    return web.json_response([_worker_model_state(request, c, keys) for c in campaigns])
 
 
 async def _handle_get(request: web.Request) -> web.Response:
@@ -606,7 +593,8 @@ async def _handle_get(request: web.Request) -> web.Response:
     c = await loop.run_in_executor(None, storage.get_campaign, cid)
     if not c:
         return web.json_response({"error": "Not found"}, status=404)
-    return web.json_response(_worker_model_state(request, c))
+    key = await asyncio.to_thread(storage.worker_slot_key, cid)
+    return web.json_response(_worker_model_state(request, c, {cid: key}))
 
 
 async def _handle_report(request: web.Request) -> web.Response:
@@ -826,25 +814,20 @@ async def _handle_report_status(request: web.Request) -> web.Response:
 
     Returns ``{slug}`` (the live artifact slug) or ``{slug: null}``. Read-only
     status probe so the UI can show "View report" + "Regenerate" upfront
-    instead of a bare "Export". Degrades gracefully when artifacts are off.
+    instead of a bare "Export". Asked through the artifact list; it degrades to
+    ``{slug: null}`` when the gateway cannot be called.
     """
     if denied := _require_auth(request):
         return denied
     cid = request.match_info["id"]
     if not storage._validate_campaign_id(cid):
         return web.json_response({"error": "Invalid campaign ID"}, status=400)
-    if not publication._HAS_ARTIFACTS:
+    if publication.export_refusal() is not None:
         return web.json_response({"slug": None})
     row = await asyncio.to_thread(publication._read_report_slug, cid)
     if row is None:
         return web.json_response({"error": "Not found"}, status=404)
-    slug = row["report_artifact_slug"]
-    if not slug:
-        return web.json_response({"slug": None})
-    # In a thread like the row read above it: the existence probe opens the
-    # artifact store, and for an artifact saved before event logs existed that
-    # read writes back a backfilled history, syncing it to the device.
-    live = await asyncio.to_thread(publication._live_report_slug, slug, cid)
+    live = await publication._live_report_slug(row["report_artifact_slug"] or None, cid)
     return web.json_response({"slug": live})
 
 
@@ -852,8 +835,9 @@ async def _handle_to_artifact(request: web.Request) -> web.Response:
     """POST /campaigns/{id}/to-artifact -- author an HTML report artifact.
 
     The report is LLM-authored (a polished, synthesized document) so it is nice
-    to read; if the LLM pool is unavailable or returns nothing, we fall back to
-    a mechanical render of FINDINGS.md so the action never hard-fails.
+    to read; if no one-shot model call is available or it returns nothing, we
+    fall back to a mechanical render of FINDINGS.md so the authoring never
+    hard-fails. The artifact is saved through the gateway's artifact create route.
     """
     if denied := _require_auth(request):
         return denied
@@ -861,8 +845,10 @@ async def _handle_to_artifact(request: web.Request) -> web.Response:
     if not storage._validate_campaign_id(cid):
         return web.json_response({"error": "Invalid campaign ID"}, status=400)
     # Fail fast before any filesystem / DB / render work if artifacts are off.
-    if not publication._HAS_ARTIFACTS:
-        return web.json_response({"error": "Artifact system unavailable"}, status=503)
+    if (refusal := publication.export_refusal()) is not None:
+        return web.json_response(
+            {"error": f"Artifact system unavailable: {refusal}"}, status=503
+        )
     d = storage._safe_campaign_dir(cid)
     if d is None:
         return web.json_response({"error": "Invalid campaign ID"}, status=400)
@@ -880,7 +866,7 @@ async def _handle_to_artifact(request: web.Request) -> web.Response:
         )
     subs = json.loads(row["sub_questions"] or "[]")
     html = await publication._author_report_html(
-        _llm_pool(request),
+        _llm_pool(request, "report"),
         question,
         subs,
         findings_md,
@@ -889,27 +875,35 @@ async def _handle_to_artifact(request: web.Request) -> web.Response:
     )
     async with publication._report_export_lock(cid):
         # Re-read under the lock: a concurrent export may have bound a slug while
-        # this one was authoring, and creating a second artifact would orphan one.
+        # this one was authoring; the report file and the create's source_path
+        # dedup keep both on one artifact.
         slug_row = await asyncio.to_thread(publication._read_report_slug, cid)
         existing_slug = slug_row["report_artifact_slug"] if slug_row else None
-        art, name, regenerated = await publication._publish_report_artifact(
-            cid, question, html, existing_slug
-        )
-    lifecycle._audit("campaign_to_artifact", cid, slug=art.slug)
+        try:
+            slug, name, regenerated = await publication._publish_report_artifact(
+                cid, question, html, existing_slug
+            )
+        except publication.ExportRefused as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+        except _gateway_api.GatewayUnavailable as exc:
+            return web.json_response(
+                {"error": f"Artifact system unavailable: {exc}"}, status=503
+            )
+    lifecycle._audit("campaign_to_artifact", cid, slug=slug)
     return web.json_response(
-        {"slug": art.slug, "name": name, "regenerated": regenerated},
+        {"slug": slug, "name": name, "regenerated": regenerated},
         status=200 if regenerated else 201,
     )
 
 
 async def _handle_knowledge_status(request: web.Request) -> web.Response:
     """GET /campaigns/{id}/knowledge-status -- has this campaign's findings
-    already been ingested into the Knowledge Library?
+    already been added to the Knowledge Library?
 
     Read-only status probe so the UI can render "Already in Knowledge" upfront
-    instead of discovering it via a 409 after the user clicks. Degrades
-    gracefully (``in_library: false``) when the Knowledge Library is
-    unavailable -- a status check must never surface a 503.
+    instead of discovering it after the user clicks. Answered from the source id
+    the upload recorded on the campaign: the library offers an app no read, so a
+    source the person later deleted in the library still reads as added.
     """
     if denied := _require_auth(request):
         return denied
@@ -919,23 +913,23 @@ async def _handle_knowledge_status(request: web.Request) -> web.Response:
     d = storage._safe_campaign_dir(cid)
     if d is None:
         return web.json_response({"error": "Invalid campaign ID"}, status=400)
-    state = request.app.get("state")
-    if state is None or not hasattr(state, "knowledge_store"):
-        return web.json_response({"in_library": False})
-    store = state.knowledge_store
-    uri = publication._knowledge_uri(d)
     try:
-        existing = await asyncio.to_thread(store.get_source_by_uri, uri)
+        source_id = await asyncio.to_thread(storage.knowledge_source_id, cid)
     except Exception:
         logger.exception("knowledge-status lookup failed for %s", cid)
         return web.json_response({"in_library": False})
-    if existing:
-        return web.json_response({"in_library": True, "source_id": existing["id"]})
+    if source_id:
+        return web.json_response({"in_library": True, "source_id": source_id})
     return web.json_response({"in_library": False})
 
 
 async def _handle_to_knowledge(request: web.Request) -> web.Response:
-    """POST /campaigns/{id}/to-knowledge -- ingest FINDINGS.md into Knowledge Library."""
+    """POST /campaigns/{id}/to-knowledge -- add FINDINGS.md to the Knowledge Library.
+
+    Uploaded through the gateway's Knowledge Library upload route, which ingests
+    it in the background. A campaign whose findings were added already answers
+    ``409``, from its recorded source id.
+    """
     if denied := _require_auth(request):
         return denied
     cid = request.match_info["id"]
@@ -947,37 +941,28 @@ async def _handle_to_knowledge(request: web.Request) -> web.Response:
     findings_path = d / "FINDINGS.md"
     if not await asyncio.to_thread(findings_path.exists):
         return web.json_response({"error": "No findings yet"}, status=404)
-    # Access knowledge store and pipeline from app state
-    state = request.app.get("state")
-    if state is None or not hasattr(state, "knowledge_store"):
-        return web.json_response({"error": "Knowledge Library unavailable"}, status=503)
-    store = state.knowledge_store
-    pipeline = request.app.get("knowledge_pipeline")
-    if pipeline is None:
-        return web.json_response({"error": "Knowledge pipeline unavailable"}, status=503)
+    if (refusal := publication.export_refusal()) is not None:
+        return web.json_response(
+            {"error": f"Knowledge Library unavailable: {refusal}"}, status=503
+        )
     raw_findings = await asyncio.to_thread(storage._read_text_or_missing, findings_path)
     if raw_findings is None:
         return web.json_response(
             {"error": "No findings yet", "code": "findings_missing"}, status=404
         )
-    uri = await publication._write_knowledge_copy(d, raw_findings)
-    # Dedup check
-    existing = await asyncio.to_thread(store.get_source_by_uri, uri)
+    existing = await asyncio.to_thread(storage.knowledge_source_id, cid)
     if existing:
         return web.json_response(
-            {"error": "Already in Knowledge Library", "id": existing["id"]}, status=409
+            {"error": "Already in Knowledge Library", "id": existing}, status=409
         )
-    # Add source and trigger ingestion
-    row = await asyncio.to_thread(publication._read_question_row, cid)
-    name = publication._knowledge_source_name(row, cid)
-    sid = await asyncio.to_thread(publication._add_source_marked_syncing, store, name, uri)
-    task = asyncio.create_task(publication._ingest_findings(pipeline, store, uri, sid, cid))
-    # Held here, not on the gateway's application (which is frozen once it
-    # serves), so the task is not garbage-collected while it runs.
-    _runtime._bg_tasks.add(task)
-    task.add_done_callback(_runtime._bg_tasks.discard)
-    lifecycle._audit("campaign_to_knowledge", cid, source_id=sid)
-    return web.json_response({"id": sid, "status": "ingesting"}, status=201)
+    outcome = await publication._add_findings_to_knowledge(cid, raw_findings)
+    if outcome.status != 201:
+        body = {"error": outcome.error}
+        if outcome.code:
+            body["code"] = outcome.code
+        return web.json_response(body, status=outcome.status)
+    lifecycle._audit("campaign_to_knowledge", cid, source_id=outcome.source_id)
+    return web.json_response({"id": outcome.source_id, "status": "ingesting"}, status=201)
 
 
 async def _handle_add_question(request: web.Request) -> web.Response:
@@ -1124,16 +1109,16 @@ async def _handle_models(request: web.Request) -> web.StreamResponse:
 
     The built-in page read ``GET /api/models`` through the dashboard's shared
     hook; that path is outside this app's API grant, so the page asks here and
-    this answers with the host's own handler for the same request (same caller,
-    same query). A gateway without it gets ``auto`` alone, which the picker
-    shows as "Default (inherit)".
+    this answers with ``ctx.model_list(request)`` (App Kit level 26), the
+    dashboard's own answer to the same request, returned as is. A gateway without
+    it gets ``auto`` alone, which the picker shows as "Default (inherit)".
     """
     if denied := _require_auth(request):
         return denied
-    host_handler = _host.models_handler()
-    if host_handler is None:
+    model_list = _host.model_list()
+    if model_list is None:
         return web.json_response([{"name": "auto", "description": ""}])
-    return await host_handler(request)
+    return await model_list(request)
 
 
 def register_routes(ctx: Any) -> list[Route]:
@@ -1153,17 +1138,15 @@ def register_routes(ctx: Any) -> list[Route]:
 
 
 async def on_startup(ctx: Any) -> None:
-    """``backend.hooks.on_startup``: build the grill's LLM pool and start the watchdog.
+    """``backend.hooks.on_startup``: start the watchdog.
 
     The watchdog reads the dashboard state off the gateway's application, which
     the context carries as ``ctx.http_app`` because the manifest declares
-    routes. Without it no campaign is watched, and health says so. It also
-    registers the app's answer to core's stopped-loop seam (``seams.py``).
+    routes. Without it no campaign is watched, and health says so. The app's
+    answer to core's stopped-loop seam is registered by core itself, from
+    ``backend/seams.py`` (see that module), not from here.
     """
     _host.bind(ctx)
-    seams.register()
-    if _runtime._grill_llm_pool is None and LLMPool is not None:
-        _runtime._grill_llm_pool = LLMPool(pool_size=1)
     http_app = getattr(ctx, "http_app", None)
     if http_app is None:
         logger.warning("Research Lab: no gateway application in the app context; not watching")
@@ -1174,16 +1157,15 @@ async def on_startup(ctx: Any) -> None:
 
 
 async def on_shutdown(ctx: Any) -> None:
-    """``backend.hooks.on_shutdown``: suspend research loops, stop the watchdog and pool.
+    """``backend.hooks.on_shutdown``: stop the watchdog and forget the worker grants.
 
     The gateway calls this on DISABLE (before the enabled flag flips), on an
-    update's reload and at gateway exit, and it cannot tell them apart. The
-    built-in's watchdog kept polling while disabled and suspended every
-    research loop and its slot trust; this copy's watchdog stops here, so the
-    suspension runs here, every time. That is safe on a reload or an exit too:
-    a suspended loop carries no stop reason, and the watchdog re-arms it and
-    re-establishes trust on its first poll after the next start, exactly as it
-    did after a re-enable.
+    update's reload and at gateway exit, and it cannot tell them apart. A disable
+    stops the app's AutoNudge loops (``app_disabled``) and revokes its worker
+    grants at the gateway, so nothing is suspended here; the app drops its own
+    grant records, so the watchdog grants each worker again after the next start
+    instead of reading the revoke as a person's, and revives the loops the
+    disable stopped.
     """
     task, _runtime._watchdog_task = _runtime._watchdog_task, None
     if task is not None and not task.done():
@@ -1192,15 +1174,7 @@ async def on_shutdown(ctx: Any) -> None:
             await task
         except asyncio.CancelledError:
             pass
-    http_app = getattr(ctx, "http_app", None)
-    state = http_app.get("state") if http_app is not None else None
-    try:
-        await watchdog._suspend_research_loops_while_disabled(state)
-    except Exception:
-        logger.exception("Research Lab: could not suspend research loops")
-    pool, _runtime._grill_llm_pool = _runtime._grill_llm_pool, None
-    if pool is not None:
-        await pool.shutdown()
+    agent_mode.forget_worker_grants()
 
 
 # Installed last, so the forwarding is live for every caller but never runs

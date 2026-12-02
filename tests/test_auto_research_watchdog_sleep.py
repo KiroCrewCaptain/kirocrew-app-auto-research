@@ -11,12 +11,13 @@ import asyncio
 import json
 import time as real_time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from auto_research_helpers import isolate_fixture  # noqa: F401
+from host_seam_fakes import FakeState, bound_seams, worker_slot
 
-from kiro_crew import platform_compat
+from backend import _compat as platform_compat
+from backend.campaign import storage
 from backend.handlers import (
     CampaignStatus,
     create_campaign,
@@ -43,13 +44,12 @@ async def _three_polls(isolate: Path, tmp_path: Path, monkeypatch, *, wall: floa
 
     Before the second poll the wall clock moves by ``wall`` seconds and awake
     time by ``awake`` seconds. Only the watchdog module sees the moved clocks
-    and the counted sleep, so the autonudge service's own timers are untouched.
-    Returns the campaign row, whether the slot has its autonudge loop, and
-    whether that loop is active.
+    and the counted sleep. The worker's slot and its AutoNudge loop are the
+    fakes of ``host_seam_fakes.py``. Returns the campaign row, whether the slot
+    has its AutoNudge loop, and whether that loop is active.
     """
     from backend import handlers as h
     from backend.campaign import watchdog as wd
-    from kiro_crew.autonudge import AutoNudgeService
 
     shift = {"wall": 0.0, "awake": 0.0}
     polls = 0
@@ -72,28 +72,26 @@ async def _three_polls(isolate: Path, tmp_path: Path, monkeypatch, *, wall: floa
         raising=False,
     )
     monkeypatch.setattr(wd, "asyncio", _StandIn(asyncio, sleep=_poll))
-    svc = AutoNudgeService(base_dir=tmp_path / "autonudge")
-    await svc.start()
-    try:
-        cid = create_campaign(
-            {"question": "Research a sufficiently detailed question here", "sources": ["web"]}
-        )["id"]
-        update_campaign_status(cid, CampaignStatus.RUNNING)
-        findings = isolate / "research" / cid / "findings"
-        findings.mkdir(parents=True, exist_ok=True)
-        findings.joinpath("cycle_001.json").write_text(
-            json.dumps({"summary": "cycle 1", "verification": None}), encoding="utf-8"
-        )
-        slot_key = f"research-{cid}"
-        loop = await svc.add(slot_key=slot_key, message="run", idle_secs=120)
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
-        monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
+    slots, _grants, svc = bound_seams()
+    cid = create_campaign(
+        {"question": "Research a sufficiently detailed question here", "sources": ["web"]}
+    )["id"]
+    update_campaign_status(cid, CampaignStatus.RUNNING)
+    findings = isolate / "research" / cid / "findings"
+    findings.mkdir(parents=True, exist_ok=True)
+    findings.joinpath("cycle_001.json").write_text(
+        json.dumps({"summary": "cycle 1", "verification": None}), encoding="utf-8"
+    )
+    state = FakeState()
+    slot = worker_slot(state, cid, running=False)  # idle between nudges
+    storage.record_worker_slot_key(cid, slot.key)
+    loop = await svc.add(slot_key=slot.key, message="run", idle_secs=120)
+    view = slots.nudges(state)
+    monkeypatch.setattr(h, "_autonudge_instance", lambda *_: view)
+    monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
 
-        slot = SimpleNamespace(_trust=True, running=False)  # idle between nudges
-        await wd._watchdog_loop({"state": SimpleNamespace(_slots={slot_key: slot})})
-        return get_campaign(cid), svc.get_by_slot(slot_key) is not None, loop.active
-    finally:
-        svc.stop()
+    await wd._watchdog_loop({"state": state})
+    return get_campaign(cid), svc.get_by_slot(slot.key) is not None, loop.active
 
 
 @pytest.mark.asyncio

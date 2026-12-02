@@ -4,12 +4,17 @@
   the row it renders commits, in commit order, under ``_brief_publish_lock``;
   a user-added question republishes it the same way.
 - The report: ``FINDINGS.md`` read back for the dashboard, its LLM-authored
-  HTML (with a mechanical fallback) and the reuse-or-create artifact export.
-- The Knowledge Library export: a scrubbed copy of the findings, its dedup key,
-  the source row, and the background ingestion that settles its sync status.
+  HTML (with a mechanical fallback) and the artifact export: the HTML is written
+  to the app's own report file and saved through the gateway's artifact create
+  route, whose ``source_path`` dedup makes a repeated export a new version of the
+  same artifact.
+- The Knowledge Library export: the scrubbed findings uploaded through the
+  gateway's Knowledge Library upload route under one file name per campaign, and
+  the source id it answers, recorded on the campaign.
 
 Every surface here is external, so content passes through ``untrusted`` first.
-HTTP status decisions stay with the route adapters in ``handlers``.
+HTTP status decisions stay with the route adapters in ``handlers``; the two
+gateway routes are called through ``_gateway_api``.
 """
 
 from __future__ import annotations
@@ -19,25 +24,17 @@ import contextlib
 import html as html_mod
 import json
 import logging
+import os
 import re
 import sqlite3
 import threading
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from . import LOGGER_NAME, storage, untrusted
-from .._host import (
-    PENDING_REASON_IMPORT_BUDGET,
-    PENDING_REASON_PROP,
-    ArtifactNotFoundError,
-    ArtifactStore,
-    FileTooLargeError,
-    ImportChunkBudgetError,
-)
-
-#: Whether the gateway has an artifact store; without one the export answers 503.
-_HAS_ARTIFACTS = ArtifactStore is not None
+from .. import _fs, _gateway_api, _host
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -321,22 +318,75 @@ def _read_report_slug(cid: str) -> sqlite3.Row | None:
         db.close()
 
 
-def _live_report_slug(slug: str, cid: str) -> str | None:
-    """``slug`` while its artifact still exists, so the UI never offers a dead
-    link; a missing artifact or a broken store reads as no report.
+def export_refusal() -> str | None:
+    """Why the two exports cannot reach the gateway, or ``None`` when they can try.
 
-    Blocking; call off-loop. The probe opens the store, and ``get`` persists a
-    backfilled event history for an artifact saved before event logs existed,
-    which syncs that write to the device.
+    Both exports call a gateway route with the app's token, so a context with no
+    origin to call (``ctx.gateway_origin()`` answers ``""``) refuses them before any
+    work. A token the gateway will not issue (the app disabled) refuses at the call.
     """
+    ctx = _host.bound()
+    origin_fn = getattr(ctx, "gateway_origin", None)
+    if not callable(origin_fn) or not callable(getattr(ctx, "app_token", None)):
+        return "this Kiro Crew gives the app no token or origin to call it"
+    if not origin_fn():
+        return "this Kiro Crew gives the app no loopback origin to call it"
+    return None
+
+
+def report_file(cid: str) -> Path:
+    """The campaign's report as the artifact export last rendered it.
+
+    In the app's own data directory, not the agent-writable campaign directory:
+    the artifact create reads the file it is pointed at, so the research worker
+    must not be able to put something else there.
+    """
+    return _host.app_data_dir() / "reports" / f"{cid}.html"
+
+
+def _write_report_file(path: Path, html: str) -> str:
+    """Write the report owner-only; return the path the artifact create is given. Blocking."""
+    _fs.ensure_directory(path.parent)
+    _fs.atomic_write(path, html, owner_only=True)
+    return os.path.realpath(path)
+
+
+def _listed_slugs(answer: _gateway_api.Answer) -> list[str]:
+    if answer.status != 200:
+        return []
+    items = answer.body.get("artifacts")
+    if not isinstance(items, list):
+        return []
+    return [
+        item["slug"]
+        for item in items
+        if isinstance(item, dict) and isinstance(item.get("slug"), str) and item["slug"]
+    ]
+
+
+async def _live_report_slug(slug: str | None, cid: str) -> str | None:
+    """The slug of the campaign's report artifact while it still exists, so the UI
+    never offers a dead link; a missing artifact or an unreachable gateway reads as
+    no report.
+
+    Asked through the artifact list: its ``source_path`` filter finds the artifact
+    made from this campaign's report file. A slug recorded by a copy that saved the
+    report without a source path is looked for in the whole list.
+    """
+    path = report_file(cid)
     try:
-        ArtifactStore().get(slug)
-    except ArtifactNotFoundError:
-        return None
+        if await asyncio.to_thread(path.is_file):
+            canonical = await asyncio.to_thread(os.path.realpath, path)
+            found = _listed_slugs(await _gateway_api.list_artifacts(source_path=canonical))
+            if found:
+                return slug if slug in found else found[0]
+        if slug:
+            return slug if slug in _listed_slugs(await _gateway_api.list_artifacts()) else None
+    except _gateway_api.GatewayUnavailable as exc:
+        logger.warning("report-status lookup failed for %s: %s", cid, exc)
     except Exception:
         logger.exception("report-status lookup failed for %s", cid)
-        return None
-    return slug
+    return None
 
 
 def _read_export_row(cid: str) -> sqlite3.Row | None:
@@ -421,168 +471,107 @@ def _persist_report_slug(cid: str, slug: str) -> None:
         db.close()
 
 
-def _reuse_or_create_report_artifact(
-    cid: str, name: str, html: str, existing_slug: str | None
-) -> tuple[Any, bool]:
-    """Blocking helper: the whole store phase of an export, ``(artifact, regenerated)``.
+class ExportRefused(RuntimeError):
+    """The gateway refused an export; ``status`` is the code to answer with."""
 
-    Every call here touches the filesystem, and each write syncs its bytes to the
-    device before it publishes them, so this belongs in a thread rather than on
-    the caller's event loop -- the report HTML is as large as the campaign made
-    it. Opening the store is part of the phase because that reads and creates
-    directories too.
-    """
-    store = ArtifactStore()
-    art = None
-    regenerated = False
-    if existing_slug:
-        try:
-            store.get(existing_slug)  # existence probe
-            art = store.update(
-                existing_slug,
-                content=html,
-                name=name,
-                description=f"Research findings for campaign {cid}",
-                actor="agent",
-                snapshot=True,
-            )
-            regenerated = True
-        except ArtifactNotFoundError:
-            art = None  # stored slug is dead — create a fresh one below
-    if art is None:
-        art = store.create(
-            name=name,
-            content=html,
-            kind="html",
-            source="subagent",
-            description=f"Research findings for campaign {cid}",
-            tags=["research"],
-        )
-    return art, regenerated
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _refusal_status(status: int) -> int:
+    """The status the app answers for a gateway refusal of *status*."""
+    if status in (400, 404, 409, 413, 429):
+        return status
+    return 503
 
 
 async def _publish_report_artifact(
     cid: str, question: str, html: str, existing_slug: str | None
-) -> tuple[Any, str, bool]:
-    """Reuse-or-create the report artifact: ``(artifact, name, regenerated)``.
+) -> tuple[str, str, bool]:
+    """Save the report as an artifact: ``(slug, name, regenerated)``.
 
-    Repeated exports update ONE artifact (new version) instead of spawning a
-    fresh duplicate on every click. A stored slug is reused only if the
-    artifact still exists -- if the user deleted it, a fresh one is created and
-    its slug re-bound, so the next export regenerates this same artifact and
-    the UI can show "View report" upfront.
-
-    The store work runs in a thread, next to the slug persist that already did.
+    The HTML is written to the campaign's report file and saved through the
+    artifact create route with that file as its ``source_path``. The route's dedup
+    makes every later export a new version of the same artifact (``200``) rather
+    than a duplicate; if the person deleted it, a fresh one is created (``201``)
+    and its slug re-bound, so the UI can show "View report" upfront. Raises
+    :class:`ExportRefused` with the gateway's reason when the route refuses, and
+    ``_gateway_api.GatewayUnavailable`` when it cannot be called.
     """
     safe_q = untrusted._redact_finding({"v": question})["v"]
     name = f"Research: {safe_q[:50]}"
-    art, regenerated = await asyncio.to_thread(
-        _reuse_or_create_report_artifact, cid, name, html, existing_slug
+    source_path = await asyncio.to_thread(_write_report_file, report_file(cid), html)
+    answer = await _gateway_api.create_artifact(
+        {
+            "name": name,
+            "content": html,
+            "kind": "html",
+            "source": "subagent",
+            "description": f"Research findings for campaign {cid}",
+            "tags": ["research"],
+            "source_path": source_path,
+        }
     )
-    if art.slug != existing_slug:
-        await asyncio.to_thread(_persist_report_slug, cid, art.slug)
-    return art, name, regenerated
+    slug = answer.body.get("slug")
+    if answer.status not in (200, 201) or not isinstance(slug, str) or not slug:
+        raise ExportRefused(
+            _refusal_status(answer.status),
+            answer.error or f"the artifact library refused the report ({answer.status})",
+        )
+    if slug != existing_slug:
+        await asyncio.to_thread(_persist_report_slug, cid, slug)
+    return slug, name, answer.status == 200
 
 
-def _knowledge_copy(campaign_dir: Path) -> Path:
-    """The scrubbed copy of FINDINGS.md that is ingested -- never the raw file."""
-    return campaign_dir / "findings_for_knowledge.md"
+def _knowledge_filename(cid: str) -> str:
+    """The file name the findings are uploaded as: one per campaign, so a repeated
+    upload lands on the same Knowledge Library source (``upload://<name>``)."""
+    return f"research-lab-{cid}.md"
 
 
-def _knowledge_uri(campaign_dir: Path) -> str:
-    """The Knowledge Library dedup key: the resolved path of the scrubbed copy.
+@dataclass(frozen=True)
+class KnowledgeOutcome:
+    """What the Knowledge Library upload answered, for the route to report."""
 
-    ``resolve()`` works before the copy is written (it is not, until the user
-    adds it), so the status probe computes it with no filesystem side effects.
-    """
-    return str(_knowledge_copy(campaign_dir).resolve())
+    status: int
+    source_id: str = ""
+    error: str = ""
+    code: str = ""
 
 
-async def _write_knowledge_copy(campaign_dir: Path, raw_findings: str) -> str:
-    """Write the scrubbed copy the Knowledge Library ingests; return its URI.
+async def _add_findings_to_knowledge(cid: str, raw_findings: str) -> KnowledgeOutcome:
+    """Upload the scrubbed findings to the Knowledge Library and record the source.
 
     The Knowledge Library is an external surface (content surfaces to users and
-    agents via RAG/search), so credentials + exfil URLs are scrubbed first: the
-    agent may have encountered secrets mid-research, and ingesting the raw file
-    would leak them.
+    agents via RAG/search), so credentials and exfil URLs are scrubbed first: the
+    agent may have encountered secrets mid-research. The upload route checks the
+    file's type, content and size and ingests it in the background; a spent import
+    budget refuses it with ``429`` and nothing is added, so the person tries again
+    later. The source id it answers is recorded on the campaign, which is what the
+    knowledge-status probe answers from.
     """
     redacted = untrusted._redact_finding({"v": raw_findings})["v"]
-    await asyncio.to_thread(storage._write_text, _knowledge_copy(campaign_dir), redacted)
-    return await asyncio.to_thread(_knowledge_uri, campaign_dir)
-
-
-def _read_question_row(cid: str) -> sqlite3.Row | None:
-    """The campaign question the source is named after. Blocking; call off-loop."""
-    db = storage._get_db()
     try:
-        return db.execute("SELECT question FROM campaigns WHERE id = ?", (cid,)).fetchone()
-    finally:
-        db.close()
-
-
-def _knowledge_source_name(row: sqlite3.Row | None, cid: str) -> str:
-    """The Knowledge Library source name, scrubbed like the content it names.
-
-    The source name is metadata on the same external surface, matching the
-    treatment the artifact export applies to its artifact name. The question is
-    redacted WHOLE, then bounded: cutting first can split a credential at the
-    60-char boundary into fragments no redaction regex matches.
-    """
-    return (
-        f"Research: {untrusted._redact_finding({'v': row['question']})['v'][:60]}"
-        if row
-        else f"Research: {cid}"
-    )
-
-
-def _add_source_marked_syncing(store: Any, name: str, uri: str) -> str:
-    """Register the findings as a Knowledge Library source, marked syncing.
-
-    The store hands out one connection per thread, so all statement work for
-    the request runs off-loop in a single worker: a lock wait on the store's
-    busy timeout must stall a thread, never the event loop. ``add_source`` rides
-    in the same call because the status UPDATE needs its ``sid`` on the same
-    per-thread connection. Blocking; call off-loop.
-    """
-    new_sid = store.add_source(name=name, source_type="local_file", uri=uri, properties={})
-    store.db.execute("UPDATE sources SET sync_status = 'syncing' WHERE id = ?", (new_sid,))
-    store.db.commit()
-    return new_sid
-
-
-async def _ingest_findings(pipeline: Any, store: Any, uri: str, sid: str, cid: str) -> None:
-    """Ingest the scrubbed copy and settle the source's sync status."""
-
-    def _mark_synced() -> None:
-        store.db.execute("UPDATE sources SET sync_status = 'synced' WHERE id = ?", (sid,))
-        store.db.commit()
-
-    def _mark_error() -> None:
-        store.db.execute("UPDATE sources SET sync_status = 'error' WHERE id = ?", (sid,))
-        store.db.commit()
-
-    def _mark_pending() -> None:
-        # The reason rides in the same take, so the Sources list can say why.
-        store.merge_source_properties(
-            sid,
-            set_keys={PENDING_REASON_PROP: PENDING_REASON_IMPORT_BUDGET},
-            sync_status="pending",
+        answer = await _gateway_api.upload_knowledge(_knowledge_filename(cid), redacted)
+    except _gateway_api.GatewayUnavailable as exc:
+        return KnowledgeOutcome(503, error=f"Knowledge Library unavailable: {exc}")
+    if answer.status == 429:
+        logger.warning("Findings upload deferred by the import budget for %s", cid)
+        return KnowledgeOutcome(
+            429,
+            error=(
+                "The Knowledge Library's import budget is spent for now; nothing was "
+                "added. Try again in a minute."
+            ),
+            code="import_budget_exceeded",
         )
-
-    try:
-        # A user's one-shot import: the click is deliberate, and this route has
-        # no budget of its own the way the watcher and artifact-sync sweeps do,
-        # so it counts against the explicit-import chunk ceiling.
-        await pipeline.ingest_file(uri, source_id=sid)
-        await asyncio.to_thread(_mark_synced)
-    except ImportChunkBudgetError as exc:
-        # Transient, so not 'error': sync_all skips an errored source, which
-        # would quiesce this one permanently over a window that clears in a
-        # minute. The findings file stays on disk, so a retry has content to
-        # re-read.
-        logger.warning("Findings ingestion deferred by import budget for %s: %s", cid, exc)
-        await asyncio.to_thread(_mark_pending)
-    except Exception as exc:
-        if not isinstance(exc, FileTooLargeError):  # the pipeline already warned
-            logger.exception("Research findings ingestion failed for %s", cid)
-        await asyncio.to_thread(_mark_error)
+    source_id = answer.body.get("source_id")
+    if answer.status != 200 or not isinstance(source_id, str) or not source_id:
+        logger.warning("Research findings upload refused for %s (%s)", cid, answer.status)
+        return KnowledgeOutcome(
+            _refusal_status(answer.status),
+            error=answer.error or f"the Knowledge Library refused the findings ({answer.status})",
+        )
+    await asyncio.to_thread(storage.record_knowledge_source_id, cid, source_id)
+    return KnowledgeOutcome(201, source_id=source_id)

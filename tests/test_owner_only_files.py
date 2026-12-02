@@ -1,9 +1,10 @@
-"""Campaign files are owner-only from creation: with the host's helpers and without.
+"""Campaign files are owner-only from creation, through the backend SDK's own helpers.
 
 Ported from the two Research Lab cases of Kiro Crew's
 ``test/test_owner_only_files.py`` (the campaigns database and the campaign
-directory), plus the same checks on a gateway without the owner-only helpers,
-where ``backend/_fs.py``'s restatements must be no more permissive.
+directory). ``backend/_fs.py`` restates none of those helpers: each is the
+gateway's own, reached through the public backend SDK, and a gateway without the
+SDK name refuses the write rather than create a file another account can read.
 """
 
 from __future__ import annotations
@@ -38,20 +39,6 @@ def _readable_by_others(root: Path) -> list[str]:
     return found
 
 
-@pytest.fixture(params=["host helpers", "no host helpers"])
-def helpers(request, monkeypatch: pytest.MonkeyPatch) -> str:
-    if request.param == "no host helpers":
-        real = _host._host_attr
-
-        def _without_file_helpers(module: str, name: str):
-            if module in {"kiro_crew.owner_only_files", "kiro_crew.sqlite_wal", "kiro_crew.atomic_write"}:
-                return None
-            return real(module, name)
-
-        monkeypatch.setattr(_host, "_host_attr", _without_file_helpers)
-    return request.param
-
-
 @pytest.fixture
 def home(_isolated_home: Path):
     """The data home, under a umask that would leave new files group/other-readable."""
@@ -63,7 +50,7 @@ def home(_isolated_home: Path):
         os.umask(previous)
 
 
-def test_the_research_campaign_store_is_owner_only(home: Path, helpers: str) -> None:
+def test_the_research_campaign_store_is_owner_only(home: Path) -> None:
     conn = storage._get_db()
     try:
         assert storage.db_path() == home / "apps" / "auto-research" / "data" / "campaigns.db"
@@ -73,7 +60,7 @@ def test_the_research_campaign_store_is_owner_only(home: Path, helpers: str) -> 
         conn.close()
 
 
-def test_research_campaign_files_are_owner_only(home: Path, helpers: str) -> None:
+def test_research_campaign_files_are_owner_only(home: Path) -> None:
     campaign = "abcd1234"
     storage.write_status(campaign, "running")
     storage.write_guidance(campaign, "focus on X")
@@ -86,13 +73,35 @@ def test_research_campaign_files_are_owner_only(home: Path, helpers: str) -> Non
     assert _readable_by_others(storage.research_dir()) == []
 
 
-def test_the_fallback_writer_refuses_a_symlink_at_the_name(tmp_path: Path, helpers: str) -> None:
-    if helpers != "no host helpers":
-        pytest.skip("the host's writer has its own tests")
-    target = tmp_path / "elsewhere.txt"
+def test_the_writer_refuses_a_symlink_at_the_name_inside_the_data_home(home: Path) -> None:
+    directory = home / "workspace" / "research" / "abcd1234"
+    directory.mkdir(parents=True)
+    target = home / "elsewhere.txt"
     target.write_text("keep", encoding="utf-8")
-    link = tmp_path / "status.json"
+    link = directory / "status.json"
     link.symlink_to(target)
     with pytest.raises(OSError):
         _fs.write_text_owner_only_in_home(link, "overwrite")
     assert target.read_text(encoding="utf-8") == "keep"
+
+
+def test_the_report_file_is_owner_only(home: Path) -> None:
+    from backend.campaign import publication
+
+    path = publication.report_file("abcd1234")
+    publication._write_report_file(path, "<html></html>")
+    assert _mode(path) == 0o600
+    assert _readable_by_others(home / "apps") == []
+
+
+def test_without_the_sdk_nothing_is_created(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_host, "_host_attr", lambda module, name: None)
+    directory = home / "workspace" / "research" / "abcd1234"
+    with pytest.raises(_host.HostCapabilityMissing):
+        _fs.ensure_directory(directory)
+    with pytest.raises(_host.HostCapabilityMissing):
+        _fs.prepare_owner_only_sqlite(home / "x.db")
+    with pytest.raises(_host.HostCapabilityMissing):
+        _fs.atomic_write(home / "x.json", "{}", owner_only=True)
+    assert not directory.exists()
+    assert not (home / "x.db").exists() and not (home / "x.json").exists()

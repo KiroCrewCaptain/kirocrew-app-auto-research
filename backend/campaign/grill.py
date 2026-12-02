@@ -124,13 +124,19 @@ def _parse_grill_nodes(raw: str) -> list[dict]:
     return out
 
 
+#: Seconds the planner's one-shot call may take. A one-shot starts a fresh
+#: tool-less session for each call, so this covers its start as well as the reply.
+_GRILL_TIMEOUT_SECS = 60.0
+
+
 async def _grill_expand_children(
     pool: Any, question: str, tree: list[dict], node_id: str | None
 ) -> list[dict]:
     """Return raw child dicts {kind, text, recommended?} for the target node.
 
-    Uses the dedicated auto_research_llm_pool (CC worker is haiku-backed — the
-    fast model the grill wants); empty-on-failure so the UI degrades gracefully.
+    *pool* is the one-shot model call (``_host.oneshot``: ``ctx.turns.run_oneshot``
+    on the tool-less ``kirocrew-lite`` agent, which runs the host's cheaper model);
+    ``None`` without one. Empty-on-failure so the UI degrades gracefully.
     """
     if pool is None:
         return []
@@ -149,7 +155,7 @@ async def _grill_expand_children(
         f"Expand this node:\n{untrusted._fence_untrusted(target)}"
     )
     try:
-        raw = await pool.send(prompt, timeout=18.0)
+        raw = await pool.send(prompt, timeout=_GRILL_TIMEOUT_SECS)
     except Exception as exc:
         logger.warning("auto_research grill expand failed: %s", exc)
         return []

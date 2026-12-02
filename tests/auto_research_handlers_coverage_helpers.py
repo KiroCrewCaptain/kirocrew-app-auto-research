@@ -3,7 +3,9 @@
 ``test_auto_research_handlers_coverage.py`` and
 ``test_auto_research_handlers_coverage_campaign_routes.py`` import them by name. The
 three autouse fixtures pin ``DB_PATH`` / ``RESEARCH_DIR`` into ``tmp_path``, fail a
-test that leaks an SSE queue, and default to no autonudge service; ``_isolate`` and
+test that leaks an SSE queue, and default to no AutoNudge view (the
+``ctx.chat_slots.nudges`` answer the app reads through ``_autonudge_instance``, which
+takes an optional dashboard state); ``_isolate`` and
 ``sse`` are declared ``@pytest.fixture(name=...)`` and imported under their function
 names. Requests are aiohttp's own ``make_mocked_request``, so no socket is bound.
 """
@@ -49,8 +51,8 @@ def _no_stray_sse_queues():
 @pytest.fixture(autouse=True)
 # nosemgrep: kirocrew.test-autouse-shared-monkeypatch -- the auto-research coverage modules' autouse no-autonudge default, moved verbatim; tracked for a de-flake pass
 def _no_autonudge(monkeypatch: pytest.MonkeyPatch):
-    """Default to 'no autonudge service' so nothing touches a live loop registry."""
-    monkeypatch.setattr(h, "_autonudge_instance", lambda: None)
+    """Default to 'no AutoNudge view' so nothing touches a loop registry."""
+    monkeypatch.setattr(h, "_autonudge_instance", lambda *_args, **_kw: None)
 
 
 def _app(**keys: Any) -> web.Application:

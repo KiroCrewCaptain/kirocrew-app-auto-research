@@ -74,18 +74,42 @@ class TestPathValidation:
         assert not _validate_campaign_id("")
 
     def test_worker_slot_key_contract(self):
+        """A new worker is ``auto-research-<cid>`` (the ``ctx.chat_slots`` grammar);
+        a campaign the built-in ran keeps ``research-<cid>``. Both are this app's."""
         from backend.session_keys import (
+            campaign_id_of_slot,
+            is_legacy_slot_key,
             is_owned_research_slot,
             is_research_slot_key,
+            legacy_research_slot_key,
             research_slot_key,
+            workflow_run_name,
         )
 
-        assert research_slot_key("a1b2c3d4") == "research-a1b2c3d4"
-        assert is_research_slot_key("research-a1b2c3d4")
-        assert is_owned_research_slot("research-a1b2c3d4", "auto-research")
-        assert not is_owned_research_slot("research-a1b2c3d4", "")
-        assert not is_research_slot_key("research-notes")
-        assert not is_research_slot_key("research-a1b2c3d4-extra")
+        assert research_slot_key("a1b2c3d4") == "auto-research-a1b2c3d4"
+        assert research_slot_key("a1b2c3d4", legacy=True) == "research-a1b2c3d4"
+        assert legacy_research_slot_key("a1b2c3d4") == "research-a1b2c3d4"
+        # A workflow run keeps the name it always had.
+        assert workflow_run_name("a1b2c3d4") == "research-a1b2c3d4"
+        for key in ("auto-research-a1b2c3d4", "research-a1b2c3d4"):
+            assert is_research_slot_key(key)
+            assert campaign_id_of_slot(key) == "a1b2c3d4"
+            assert is_owned_research_slot(key, "auto-research")
+            assert not is_owned_research_slot(key, "")
+            assert not is_owned_research_slot(key, "other-app")
+        assert is_legacy_slot_key("research-a1b2c3d4")
+        assert not is_legacy_slot_key("auto-research-a1b2c3d4")
+        for bad in (
+            "research-notes",
+            "research-a1b2c3d4-extra",
+            "auto-research-notes",
+            "auto-research-a1b2c3d4-extra",
+            "xauto-research-a1b2c3d4",
+        ):
+            assert not is_research_slot_key(bad)
+            assert campaign_id_of_slot(bad) is None
+        with pytest.raises(ValueError):
+            research_slot_key("../etc")
 
     def test_safe_dir_rejects_invalid(self, tmp_path: Path):
         with patch("backend.handlers.RESEARCH_DIR", tmp_path):
@@ -589,7 +613,6 @@ class TestStalledCampaignVerdict:
         """A source-owned tombstone is sufficient and short-circuits the
         LLM-written marker fallback."""
         from backend import handlers as h
-        from kiro_crew.autonudge import AUTONUDGE_STOP_REASON
 
         f = self._write_finding(
             _isolate, 9, {"summary": "final synthesis", "verification": None}
@@ -602,7 +625,7 @@ class TestStalledCampaignVerdict:
         status, message = h._stalled_campaign_verdict(
             self.CID,
             [f],
-            stopped_reason=AUTONUDGE_STOP_REASON,
+            stopped_reason=h.stop_directive_reason(),
         )
         assert status == CampaignStatus.STOPPED
         assert "preserved" in (message or "")
@@ -610,13 +633,12 @@ class TestStalledCampaignVerdict:
     def test_stop_tombstone_without_readable_findings_stays_failed(self):
         """A deterministic stop source must not claim findings were preserved
         when the worker produced no readable result."""
-        from backend.handlers import _stalled_campaign_verdict
-        from kiro_crew.autonudge import AUTONUDGE_STOP_REASON
+        from backend.handlers import _stalled_campaign_verdict, stop_directive_reason
 
         status, _ = _stalled_campaign_verdict(
             self.CID,
             [],
-            stopped_reason=AUTONUDGE_STOP_REASON,
+            stopped_reason=stop_directive_reason(),
         )
         assert status == CampaignStatus.FAILED
 
@@ -1004,23 +1026,16 @@ class TestGrillSuggestedCycles:
 
 
 def _install_fake_pool(app, pool) -> None:
-    """Replace the grill endpoint's LLM pool BEFORE the app starts.
+    """Answer the grill's one-shot model call with *pool*'s ``send``.
 
-    The ``on_startup`` hook builds the grill's pool (an inert stand-in here: the
-    conftest never lets a test build the host's real ``LLMPool``, which would
-    spawn a model process); hooks run in registration order, so this one runs
-    after it, shuts that pool down and installs ``pool`` in its place.
+    The grill asks ``ctx.turns.run_oneshot`` (a ``FakeTurns`` on the bound
+    context, so no test starts a model process); this replies through *pool* and
+    keeps each call's label and request in ``FakeTurns.calls``.
     """
+    del app  # the context the routes were mounted with is the bound one
+    from backend import _host
 
-    async def _swap(app_) -> None:
-        from backend import handlers as _handlers
-
-        real = _handlers._grill_llm_pool
-        if real is not None:
-            await real.shutdown()
-        _handlers._grill_llm_pool = pool
-
-    app.on_startup.append(_swap)
+    _host.bound().turns.reply = lambda prompt: pool.send(prompt)
 
 
 class TestGrillHTTP:
@@ -1079,6 +1094,64 @@ class TestGrillHTTP:
             assert nodes[0]["recommended"] == "prod"
             assert nodes[1]["origin"] == "grill"
             assert "first round" in captured["prompt"]
+        from aiohttp import web
+
+        from backend import _host
+
+        # One tool-less one-shot per expand, charged to the person who clicked.
+        (call,) = _host.bound().turns.calls
+        assert call["label"] == "grill"
+        assert isinstance(call["on_behalf_of"], web.BaseRequest)
+
+    @pytest.mark.asyncio
+    async def test_expand_without_one_shot_calls_offers_no_nodes(self, app):
+        """A Kiro Crew that runs no one-shot for the app: the grill is unavailable
+        and the page offers manual sub-questions instead."""
+        from aiohttp.test_utils import TestClient, TestServer
+
+        from backend import _host
+
+        _host.bound().turns = None
+        async with TestClient(TestServer(app)) as c:
+            r = await c.post(
+                "/api/apps/auto-research/grill/expand",
+                json={
+                    "question": "Should we migrate auth to BigWeaver service?",
+                    "tree": [],
+                    "node_id": None,
+                    "mode": "generate",
+                },
+            )
+            assert r.status == 200
+            assert (await r.json())["nodes"] == []
+
+    @pytest.mark.asyncio
+    async def test_a_failed_one_shot_offers_no_nodes(self, app):
+        from aiohttp.test_utils import TestClient, TestServer
+
+        from backend import _host
+
+        def _refused(_prompt: str) -> BaseException:
+            return PermissionError("spawning is off for this app")
+
+        _host.bound().turns.reply = _refused
+        async with TestClient(TestServer(app)) as c:
+            r = await c.post(
+                "/api/apps/auto-research/grill/expand",
+                json={
+                    "question": "Should we migrate auth to BigWeaver service?",
+                    "tree": [],
+                    "node_id": None,
+                    "mode": "generate",
+                },
+            )
+            assert r.status == 200
+            assert (await r.json())["nodes"] == []
+
+    def test_the_planner_budget_covers_a_cold_one_shot_session(self):
+        from backend.campaign import grill
+
+        assert grill._GRILL_TIMEOUT_SECS == 60.0
 
     @pytest.mark.asyncio
     async def test_expand_depth_cap(self, app):

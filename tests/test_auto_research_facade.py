@@ -131,8 +131,6 @@ class TestIdentity:
             "backend._runtime"
         }
         assert sorted(n for n, o in h._EXPORTS.items() if o == "backend._runtime") == [
-            "_bg_tasks",
-            "_grill_llm_pool",
             "_watchdog_task",
         ]
         assert sorted(p.stem for p in _CAMPAIGN_DIR.glob("*.py")) == sorted(["__init__", *_LAYERS])
@@ -146,7 +144,7 @@ class TestIdentity:
         is pinned in ``test_auto_research_campaign_contract.py``."""
         public = {name for name in set(vars(h)) | set(h._EXPORTS) if not name.startswith("_")}
         assert h.__all__ == sorted(public)
-        assert {"LLMPool", "logger", "register_routes"} <= set(h.__all__)
+        assert {"logger", "register_routes", "string_field_error"} <= set(h.__all__)
         assert set(h.__all__) <= set(dir(h))
 
     def test_an_unknown_name_is_still_an_attribute_error(self):
@@ -182,17 +180,19 @@ class TestPatchReach:
         self, monkeypatch: pytest.MonkeyPatch
     ):
         """The slot-key helper is used by ``agent_mode`` and ``watchdog``; one
-        patch through the facade must reach both callers."""
+        patch through the facade must reach both callers. A campaign with no
+        recorded worker key is looked for under both spellings, the app's own
+        first, then the built-in's ``research-<cid>``."""
         looked_up: list[str] = []
         svc = SimpleNamespace(
             get_by_slot=lambda key: looked_up.append(key), remove=AsyncMock(), update=AsyncMock()
         )
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
-        monkeypatch.setattr(h, "research_slot_key", lambda cid: f"patched-{cid}")
+        monkeypatch.setattr(h, "_autonudge_instance", lambda *_: svc)
+        monkeypatch.setattr(h, "research_slot_key", lambda cid, **_kw: f"patched-{cid}")
         monkeypatch.setattr(h, "_campaign_run_is_current", lambda _cid, _started: False)
         await h._stop_loop("0123abcd", remove=True)
         await h._settle_campaign_from_watchdog("0123abcd", [], {}, {}, observed_started_at=1.0)
-        assert looked_up == ["patched-0123abcd", "patched-0123abcd"]
+        assert looked_up == ["patched-0123abcd", "research-0123abcd"] * 2
 
     def test_a_delete_is_forwarded_too(self, monkeypatch: pytest.MonkeyPatch):
         original = watchdog.POLL_INTERVAL
@@ -204,8 +204,8 @@ class TestPatchReach:
 
     def test_facade_owned_names_bind_normally(self, monkeypatch: pytest.MonkeyPatch):
         marker = object()
-        monkeypatch.setattr(h, "LLMPool", marker)
-        assert vars(h)["LLMPool"] is marker
+        monkeypatch.setattr(h, "ROUTES", marker)
+        assert vars(h)["ROUTES"] is marker
 
 
 class TestUndo:
@@ -662,7 +662,7 @@ _MUST_FLAG = {
 _MUST_IGNORE = {
     "create=False": (_FACADE_IMPORT + "patch.object(h, '_emit_sse', create=False)", None),
     "no create": (_FACADE_IMPORT + "patch.object(h, '_emit_sse', Mock())", None),
-    "facade-owned name": (_FACADE_IMPORT + "patch.object(h, 'LLMPool', create=True)", None),
+    "facade-owned name": (_FACADE_IMPORT + "patch.object(h, 'ROUTES', create=True)", None),
     "aliased patch on the owner": (
         f"from unittest.mock import patch as _patch\n_patch('{_OWNER}._emit_sse', create=True)",
         None,

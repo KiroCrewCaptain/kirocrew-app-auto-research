@@ -1,121 +1,64 @@
-"""File helpers Research Lab used from ``kiro_crew.owner_only_files``,
-``kiro_crew.atomic_write`` and ``kiro_crew.sqlite_wal``.
+"""File helpers for the campaign store and directory, through the backend SDK.
 
-Campaign files hold research findings, so they are created owner-only. The
-gateway's own helpers are used whenever it has them: they also refuse to act
-through a symlinked directory inside the data home and publish a new database
-file with a hard link. On a gateway without them the restatements below keep
-the part that matters for confidentiality, ``0700`` directories and ``0600``
-files from creation (POSIX), and drop the rest; PORTING.md lists that as a gap.
-Each fallback is never more permissive than the host's helper.
+Campaign files hold research findings, so they are created owner-only. Every
+helper here is the gateway's own, reached through the public backend SDK
+(``_host.sdk``): it refuses to act through a symlinked directory inside the data
+home, publishes a new database file owner-only and retries the Windows
+sharing-violation window. A gateway without the SDK name refuses the operation
+(:class:`_host.HostCapabilityMissing`); nothing here restates a security control.
+
+Two helpers carry no policy and are the app's own: switching the campaigns
+database into WAL mode, and the names of the files SQLite keeps beside it.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import sqlite3
-import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 from . import _host
 
-_IS_POSIX = sys.platform != "win32"
-_DIR_MODE = 0o700
+#: The files SQLite keeps beside a database (SQLite's own names).
+SQLITE_SIDECAR_SUFFIXES: tuple[str, ...] = ("-wal", "-shm", "-journal")
+
 _FILE_MODE = 0o600
 
 
-def _host_fn(module: str, name: str) -> Any | None:
-    fn = _host._host_attr(module, name)
-    return fn if callable(fn) else None
-
-
 def mkdirs_owner_only(path: str | os.PathLike[str]) -> None:
-    """``mkdir -p`` where every directory it creates is ``0700`` (POSIX)."""
-    host = _host_fn("kiro_crew.owner_only_files", "mkdirs_owner_only")
-    if host is not None:
-        host(path)
-        return
-    if not _IS_POSIX:
-        Path(path).mkdir(parents=True, exist_ok=True)
-        return
-    target = Path(os.path.abspath(os.fspath(path)))
-    missing: list[Path] = []
-    probe = target
-    while not probe.exists() and probe != probe.parent:
-        missing.append(probe)
-        probe = probe.parent
-    for directory in reversed(missing):
-        try:
-            os.mkdir(directory, _DIR_MODE)
-        except FileExistsError:
-            if not directory.is_dir():
-                raise
+    """``mkdir -p`` where every directory it creates is ``0700`` (SDK level 22)."""
+    _host.require_sdk("mkdirs_owner_only")(path)
 
 
 def ensure_directory(path: str | os.PathLike[str]) -> None:
-    """``mkdir -p``, owner-only inside the data home (the host decides where that is)."""
-    host = _host_fn("kiro_crew.owner_only_files", "ensure_directory")
-    if host is not None:
-        host(path)
-        return
-    mkdirs_owner_only(path)
+    """``mkdir -p``, owner-only inside the data home (SDK ``ensure_owner_only_dir``)."""
+    _host.require_sdk("ensure_owner_only_dir")(path)
 
 
 def write_text_owner_only_in_home(path: str | os.PathLike[str], text: str) -> None:
-    """Write UTF-8 *text* to *path*, ``0600`` from creation (POSIX)."""
-    host = _host_fn("kiro_crew.owner_only_files", "write_text_owner_only_in_home")
-    if host is not None:
-        host(path, text)
-        return
-    data = text.encode("utf-8")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(os.fspath(path), flags, _FILE_MODE)
-    try:
-        if _IS_POSIX:
-            os.fchmod(fd, _FILE_MODE)
-        view = memoryview(data)
-        while view:
-            written = os.write(fd, view)
-            view = view[written:]
-    finally:
-        os.close(fd)
+    """Write UTF-8 *text* to *path* in place, ``0600`` from creation inside the data home.
+
+    The SDK's ``owner_only_opener_for`` (level 22): inside the data home a new file
+    is born owner-only and a link at the final name raises ``OSError``; anywhere
+    else the file is opened as a plain ``open`` would. A missing parent is never
+    created: the caller's directory may have been deleted concurrently, and that
+    deletion must keep winning.
+    """
+    opener = _host.require_sdk("owner_only_opener_for")(path)
+    with open(path, "w", encoding="utf-8", opener=opener) as handle:
+        handle.write(text)
 
 
 def prepare_owner_only_sqlite(db_path: str | os.PathLike[str]) -> None:
-    """Make sure SQLite opens *db_path* as an owner-only file. Call before ``connect``."""
-    host = _host_fn("kiro_crew.owner_only_files", "prepare_owner_only_sqlite")
-    if host is not None:
-        host(db_path)
-        return
-    if not _IS_POSIX:
-        return
-    path = os.fspath(db_path)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, _FILE_MODE)
-    except FileExistsError:
-        pass
-    else:
-        os.close(fd)
-    for suffix in ("", "-wal", "-shm", "-journal"):
-        candidate = path + suffix
-        try:
-            if not os.path.islink(candidate) and os.path.isfile(candidate):
-                os.chmod(candidate, _FILE_MODE)
-        except OSError:
-            continue
+    """Make sure SQLite opens *db_path* as an owner-only file (SDK level 22)."""
+    _host.require_sdk("prepare_owner_only_sqlite")(db_path)
 
 
 def enable_wal(conn: sqlite3.Connection, *, timeout_secs: float) -> str:
     """Put *conn*'s database in WAL mode, retrying a lock conflict until *timeout_secs*."""
-    host = _host_fn("kiro_crew.sqlite_wal", "enable_wal")
-    if host is not None:
-        return host(conn, timeout_secs=timeout_secs)
     row = conn.execute("PRAGMA journal_mode").fetchone()
     if row is not None and str(row[0]).lower() == "wal":
         return "wal"
@@ -134,52 +77,30 @@ def enable_wal(conn: sqlite3.Connection, *, timeout_secs: float) -> str:
         return str(row[0]).lower() if row is not None else "wal"
 
 
-#: The files SQLite keeps beside a database, the host's list when it has one.
-SQLITE_SIDECAR_SUFFIXES: tuple[str, ...] = tuple(
-    _host._host_attr("kiro_crew.owner_only_files", "SQLITE_SIDECAR_SUFFIXES")
-    or ("-wal", "-shm", "-journal")
-)
+def atomic_write(path: Path | str, content: str, *, owner_only: bool = False) -> None:
+    """Replace *path* with UTF-8 *content* through a uniquely named temp file (SDK).
 
-
-def atomic_write(path: Path | str, content: str) -> None:
-    """Replace *path* with UTF-8 *content* through a uniquely named temp file.
-
-    The unique name keeps two writers of one file from sharing a staging file.
-    The host's helper also retries the rename through the Windows
-    sharing-violation window; the restatement renames once.
+    The unique name keeps two writers of one file from sharing a staging file, and
+    the gateway's helper retries the rename through the Windows sharing-violation
+    window. *owner_only* gives the new file ``0600``.
     """
-    host = _host_fn("kiro_crew.atomic_write", "atomic_write")
-    if host is not None:
-        host(path, content)
-        return
-    target = Path(path)
-    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-        os.replace(tmp, target)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
-        raise
+    write = _host.require_sdk("atomic_write")
+    if owner_only:
+        write(path, content, mode=_FILE_MODE)
+    else:
+        write(path, content)
 
 
 def read_json_or(path: Path | str, default: Any, *, logger: logging.Logger, what: str) -> Any:
-    """``json.loads`` a small file, or *default*: silently when absent or malformed,
-    with one warning (no path, no content) on any other read failure."""
-    host = _host_fn("kiro_crew.atomic_write", "read_json_or")
-    if host is not None:
-        return host(path, default, logger=logger, what=what)
+    """``json.loads`` a small file, or *default* (SDK level 22).
+
+    Silent when absent or malformed, one warning (no path, no content) on any other
+    read failure. A gateway without the SDK name answers *default* with a warning,
+    the answer a read fault already gets.
+    """
     try:
-        raw = Path(path).read_bytes()
-    except FileNotFoundError:
+        read = _host.require_sdk("read_json_or")
+    except _host.HostCapabilityMissing:
+        logger.warning("%s read degraded (no host reader); using the default", what)
         return default
-    except OSError as exc:
-        logger.warning("%s read degraded (%s); using the default", what, type(exc).__name__)
-        return default
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except ValueError:
-        return default
+    return read(path, default, logger=logger, what=what)

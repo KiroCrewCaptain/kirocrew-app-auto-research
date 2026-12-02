@@ -8,17 +8,19 @@ the module does *between* those pieces:
     and the ``_poll_workflow_campaign`` adapter that translates a Dynamic
     Workflow run's events into the cycle-file + SSE model the UI consumes,
     plus the three tiny ``workflow_run.json`` accessors it depends on;
-  * the **watchdog loop** — the disabled-app suspension, the 24h trust expiry,
-    trust re-establishment, loop re-arming, the count-advance transitions
-    (COMPLETE / cycle cap / STAGNANT) and the idle-deadline settle;
+  * the **watchdog loop** — standing down while the app is disabled, the 24h
+    grant expiry, a person's revoke, granting a new worker slot, reviving a loop
+    a pause or a disable stopped, the count-advance transitions (COMPLETE / cycle
+    cap / STAGNANT) and the idle-deadline settle;
   * the **SSE stream handler**, driven with a stubbed ``StreamResponse`` so no
     listening socket is bound;
   * the **grill question-tree** helpers and their HTTP endpoint;
   * the **guard rails** every handler runs first — the 401 when the gateway's
     auth middleware never ran and the 400 on a malformed campaign id or body.
 
-Everything is patched at the workflow-service and autonudge boundary, so no
-network, no subprocess and no real gateway is involved. ``DB_PATH`` /
+Everything is patched at the public seams (``ctx.workflows``, and the chat slot,
+AutoNudge view and grant fakes of ``host_seam_fakes.py``), so no network, no
+subprocess and no real gateway is involved. ``DB_PATH`` /
 ``RESEARCH_DIR`` are pinned into ``tmp_path`` (the same
 fixture shape ``test_auto_research.py`` uses) on top of the per-test
 ``KIROCREW_HOME`` that ``conftest.py`` already pins, so nothing is written
@@ -60,9 +62,11 @@ from auto_research_handlers_coverage_helpers import (
     _write_finding,
 )
 from dashboard_owner_helpers import as_owner
+from host_seam_fakes import FakeSlot, FakeState, bound_seams, worker_slot
 from workflow_seam_helpers import bind_workflows
 
 from backend import handlers as h
+from backend.campaign import agent_mode
 from kiro_crew.testing.wait import async_wait_until
 
 # --- helpers ----------------------------------------------------------------
@@ -129,6 +133,22 @@ async def _await_until(predicate, timeout: float = 10.0) -> bool:
     """True once ``predicate()`` holds; a wait that never does fails by name."""
     await async_wait_until(predicate, timeout=timeout)
     return True
+
+
+def _with_nudges(monkeypatch: pytest.MonkeyPatch, state: Any):
+    """Serve the bound ``ctx.chat_slots`` AutoNudge view over *state*.
+
+    Returns the bound fakes, ``(slots, grants, service)``.
+
+    The gateway's view defaults to its own dashboard state when the app passes
+    none; the watchdog's settlement and ``_stop_loop`` ask without one, so the
+    stand-in answers over the test's state either way.
+    """
+    slots, grants, service = bound_seams()
+    monkeypatch.setattr(
+        h, "_autonudge_instance", lambda st=None: slots.nudges(st if st is not None else state)
+    )
+    return slots, grants, service
 
 
 # --- workflow_run.json accessors -------------------------------------------
@@ -531,16 +551,31 @@ class TestPollWorkflowCampaign:
 
 class TestWatchdogLoop:
     @pytest.mark.asyncio
-    async def test_disabled_app_suspends_research_loops(
+    async def test_a_disabled_app_stands_down_and_touches_nothing(
         self, _isolate: Path, fast_watchdog, monkeypatch: pytest.MonkeyPatch
     ):
-        monkeypatch.setattr(h, "is_app_enabled", lambda _name: False)
-        suspend = AsyncMock()
-        monkeypatch.setattr(h, "_suspend_research_loops_while_disabled", suspend)
+        """The gateway stops a disabled app's loops (``app_disabled``) and ends its
+        grants itself, so the watchdog only stands down: no campaign is read."""
+        asked = {"n": 0}
+
+        def _disabled(_name: str) -> bool:
+            asked["n"] += 1
+            return False
+
+        monkeypatch.setattr(h, "is_app_enabled", _disabled)
         cid = _campaign()
         _running(cid)
-        assert await _drive_watchdog({"state": None}, lambda: suspend.await_count > 0)
+        state = FakeState()
+        slot = worker_slot(state, cid)
+        slots, grants, service = _with_nudges(monkeypatch, state)
+        loop = await service.add(slot_key=slot.key, message="run")
+        reads = MagicMock(wraps=h._list_cycle_files)
+        monkeypatch.setattr(h, "_list_cycle_files", reads)
+        assert await _drive_watchdog({"state": state}, lambda: asked["n"] >= 3)
         assert _status(cid) == h.CampaignStatus.RUNNING  # untouched while disabled
+        assert loop.active is True
+        assert grants.holds_made == []
+        reads.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_workflow_mode_campaign_is_delegated_to_the_adapter(
@@ -557,11 +592,13 @@ class TestWatchdogLoop:
         assert (h.get_campaign(cid) or {})["total_cycles"] == 0
 
     @pytest.mark.asyncio
-    async def test_expired_trust_forces_reauthorization(self, _isolate: Path, fast_watchdog, sse):
+    async def test_expired_grant_forces_reauthorization(self, _isolate: Path, fast_watchdog, sse):
         cid = _campaign()
         _running(cid, started_at=time.time() - (h._TRUST_TTL_SECS + 60))
-        slot = SimpleNamespace(_trust=True, running=False)
-        state = SimpleNamespace(_slots={f"research-{cid}": slot})
+        state = FakeState()
+        slot = worker_slot(state, cid)
+        _slots, grants, _service = bound_seams()
+        assert agent_mode.grant_worker_trust(slot.key, slot, ttl_secs=60)
         assert await _drive_watchdog(
             {"state": state},
             # Wait on BOTH the status commit and the independently-scheduled SSE
@@ -570,81 +607,105 @@ class TestWatchdogLoop:
             # before _drive_watchdog's finally cancels the loop.
             lambda: _status(cid) == h.CampaignStatus.NEEDS_INPUT and "needs_input" in sse.types(),
         )
-        assert slot._trust is False
+        # The app's own grant on the slot is ended through ctx.auto_approve.
+        assert grants.grants == {}
+        assert slot._trust_scope == ""
+        assert f"campaign-{cid}" in grants.released
         question = json.loads((h._campaign_dir(cid) / "questions.json").read_text())
         assert "24h" in question["question"]
         assert "needs_input" in sse.types()
 
     @pytest.mark.asyncio
-    async def test_expired_trust_clears_the_session_policy_children_read(
-        self, _isolate: Path, fast_watchdog, sse
+    @pytest.mark.parametrize("stopped_reason", ["manual", "app_disabled"])
+    async def test_a_new_slot_is_granted_and_a_paused_or_disabled_loop_revived(
+        self, _isolate: Path, fast_watchdog, monkeypatch: pytest.MonkeyPatch, stopped_reason: str
     ):
-        """Turn admission caches ``_trust`` as the session's ``approval_policy``; the
-        spawn gate and each child's tool approval read that, not the flag."""
-        from kiro_crew.dashboard.chat_utils_slots import effective_session_key
-
-        cid = _campaign()
-        _running(cid, started_at=time.time() - (h._TRUST_TTL_SECS + 60))
-        slot = SimpleNamespace(key=f"research-{cid}", _trust=True, running=False)
-        policies = {effective_session_key(slot): "auto"}
-        sessions = SimpleNamespace(set_approval_policy=policies.__setitem__)
-        state = SimpleNamespace(_slots={slot.key: slot}, sessions=sessions)
-        assert await _drive_watchdog(
-            {"state": state},
-            lambda: _status(cid) == h.CampaignStatus.NEEDS_INPUT and "needs_input" in sse.types(),
-        )
-        assert policies == {effective_session_key(slot): ""}
-
-    @pytest.mark.asyncio
-    async def test_trust_is_reestablished_and_a_paused_loop_rearmed(
-        self, _isolate: Path, fast_watchdog, monkeypatch: pytest.MonkeyPatch
-    ):
-        from kiro_crew.autonudge import AutoNudgeService
-        from kiro_crew.dashboard.chat_utils_slots import effective_session_key
-
+        """A plain pause (``manual``) and the gateway's disable stop
+        (``app_disabled``) are the two stops the app revives; the grant is held
+        for the time left of the 24h cap."""
         cid = _campaign()
         _running(cid)
-        slot = SimpleNamespace(key=f"research-{cid}", _trust=False, running=True)
-        policies: dict[str, str] = {}
-        sessions = SimpleNamespace(set_approval_policy=policies.__setitem__)
-        state = SimpleNamespace(_slots={slot.key: slot}, sessions=sessions)
-        svc = AutoNudgeService(base_dir=_isolate / "autonudge")
-        await svc.start()
-        try:
-            loop = await svc.add(slot_key=f"research-{cid}", message="run", idle_secs=60)
-            await svc.update(loop.id, active=False)
-            monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
-            assert await _drive_watchdog({"state": state}, lambda: slot._trust and loop.active)
-            assert svc.get_by_slot(f"research-{cid}") is loop
-            assert loop.active is True
-            assert slot._trust is True
-            # The spawn gate reads the session policy, not the flag: the re-grant
-            # lands mid-turn on a running slot, so it must store it now.
-            assert policies == {effective_session_key(slot): "auto"}
-        finally:
-            svc.stop()
+        state = FakeState()
+        slot = worker_slot(state, cid, running=True)
+        slots, grants, service = _with_nudges(monkeypatch, state)
+        loop = await service.add(slot_key=slot.key, message="run", idle_secs=60)
+        await service.update(loop.id, active=False, stopped_reason=stopped_reason)
+        assert await _drive_watchdog(
+            {"state": state}, lambda: bool(grants.grants) and loop.active
+        )
+        assert service.get_by_slot(slot.key) is loop
+        assert loop.active is True
+        assert loop.stopped_reason == ""
+        held, ttl = grants.grants[f"campaign-{cid}"]
+        assert held is slot
+        assert 0 < ttl <= h._TRUST_TTL_SECS
+
+    @pytest.mark.asyncio
+    async def test_a_stop_the_app_may_not_revive_is_left_to_the_stall_verdict(
+        self, _isolate: Path, fast_watchdog, polls, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A loop the gateway stopped for a reason of its own (an approval stall) is
+        never asked to revive, so no denial is written every poll."""
+        cid = _campaign(auto_approve=True)
+        _running(cid)
+        state = FakeState()
+        slot = worker_slot(state, cid)
+        slots, _grants, service = _with_nudges(monkeypatch, state)
+        loop = await service.add(slot_key=slot.key, message="run", idle_secs=60)
+        await service.update(loop.id, active=False, stopped_reason="approval_stalled")
+        assert await _drive_watchdog({"state": state}, lambda: polls["n"] >= 3)
+        assert loop.active is False
+        view = slots.nudges(state)
+        assert [u for u in view.updates if u[1] is True] == []
+        assert _status(cid) == h.CampaignStatus.RUNNING
+
+    @pytest.mark.asyncio
+    async def test_a_revival_the_gateway_declines_is_asked_once(
+        self, _isolate: Path, fast_watchdog, polls, monkeypatch: pytest.MonkeyPatch
+    ):
+        cid = _campaign(auto_approve=True)
+        _running(cid)
+        state = FakeState()
+        slot = worker_slot(state, cid)
+        _slots, _grants, service = _with_nudges(monkeypatch, state)
+        loop = await service.add(slot_key=slot.key, message="run", idle_secs=60)
+        await service.update(loop.id, active=False, stopped_reason="manual")
+        asked: list[str] = []
+
+        async def _declined(loop_id: str, *, active=None, stopped_reason=None):
+            asked.append(loop_id)
+            return None  # a spent bound, or the slot not holding the key
+
+        declining = SimpleNamespace(
+            get_by_slot=service.get_by_slot,
+            list_all=service.list_all,
+            remove=service.remove,
+            update=_declined,
+        )
+        monkeypatch.setattr(h, "_autonudge_instance", lambda st=None: declining)
+        assert await _drive_watchdog({"state": state}, lambda: polls["n"] >= 4)
+        assert asked == [loop.id]
+        assert loop.active is False
 
     @pytest.mark.asyncio
     async def test_a_person_revoke_parks_the_campaign_instead_of_regranting(
-        self, _isolate: Path, fast_watchdog, sse, monkeypatch: pytest.MonkeyPatch
+        self, _isolate: Path, fast_watchdog, sse
     ):
-        """Trust the app granted and a person then cleared on the SAME slot stays
-        cleared: the watchdog parks the campaign for re-authorization."""
-        from backend.campaign import agent_mode
-
-        monkeypatch.setattr(agent_mode, "_held_worker_trust", {})
+        """A grant the app held and a person then ended on the SAME slot stays
+        ended: the watchdog parks the campaign for re-authorization."""
         cid = _campaign()
         _running(cid)
-        slot_key = f"research-{cid}"
-        slot = SimpleNamespace(_trust=False, running=False)
-        agent_mode.grant_worker_trust(None, slot_key, slot)
-        slot._trust = False  # the person's revoke
-        state = SimpleNamespace(_slots={slot_key: slot})
+        state = FakeState()
+        slot = worker_slot(state, cid)
+        _slots, grants, _service = bound_seams()
+        assert agent_mode.grant_worker_trust(slot.key, slot, ttl_secs=3600)
+        grants.revoke(f"campaign-{cid}")  # the person's revoke
         assert await _drive_watchdog(
             {"state": state},
             lambda: _status(cid) == h.CampaignStatus.NEEDS_INPUT and "needs_input" in sse.types(),
         )
-        assert slot._trust is False
+        assert grants.grants == {}
+        assert len(grants.holds_made) == 1  # never granted back
         qpath = h._campaign_dir(cid) / "questions.json"
         assert "turned off" in json.loads(qpath.read_text())["question"]
         # An answer in the guidance box clears the question and sets RUNNING without
@@ -655,7 +716,65 @@ class TestWatchdogLoop:
             {"state": state},
             lambda: _status(cid) == h.CampaignStatus.NEEDS_INPUT and qpath.exists(),
         )
-        assert slot._trust is False
+        assert grants.grants == {}
+        assert len(grants.holds_made) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_new_slot_object_is_granted_again(
+        self, _isolate: Path, fast_watchdog, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A gateway restart rebuilds the slot: the new object carries no grant and
+        no revoke record, so the watchdog grants it as before."""
+        cid = _campaign(auto_approve=True)
+        _running(cid)
+        state = FakeState()
+        first = worker_slot(state, cid)
+        _slots, grants, _service = bound_seams()
+        assert agent_mode.grant_worker_trust(first.key, first, ttl_secs=3600)
+        rebuilt = state.add(FakeSlot(key=first.key))
+        assert await _drive_watchdog({"state": state}, lambda: len(grants.holds_made) == 2)
+        assert grants.grants[f"campaign-{cid}"][0] is rebuilt
+        assert _status(cid) == h.CampaignStatus.RUNNING
+
+    @pytest.mark.asyncio
+    async def test_a_refused_grant_is_not_asked_again_every_poll(
+        self, _isolate: Path, fast_watchdog, polls
+    ):
+        """A policy that denies auto-approve refuses the grant; the worker stays on
+        interactive approval and the watchdog does not re-ask until a Resume."""
+        cid = _campaign(auto_approve=True)
+        _running(cid)
+        state = FakeState()
+        worker_slot(state, cid)
+        _slots, grants, _service = bound_seams()
+        grants.refuse = True
+        asked: list[str] = []
+        real_hold = grants.hold
+
+        def _counted(slot, name, *, ttl_secs):
+            asked.append(name)
+            return real_hold(slot, name, ttl_secs=ttl_secs)
+
+        grants.hold = _counted
+        assert await _drive_watchdog({"state": state}, lambda: polls["n"] >= 4)
+        assert asked == [f"campaign-{cid}"]
+        assert _status(cid) == h.CampaignStatus.RUNNING
+
+    @pytest.mark.asyncio
+    async def test_a_model_the_slot_could_not_take_mid_turn_lands_between_turns(
+        self, _isolate: Path, fast_watchdog, monkeypatch: pytest.MonkeyPatch
+    ):
+        cid = _campaign(auto_approve=True)
+        _running(cid)
+        state = FakeState()
+        slot = worker_slot(state, cid, running=True, model="old-pick")
+        slots, _grants, _service = _with_nudges(monkeypatch, state)
+        assert agent_mode.apply_campaign_model(state, slot, slot.key, "new-pick") is False
+        assert agent_mode.pending_model(slot.key) == "new-pick"
+        slot.running = False
+        assert await _drive_watchdog({"state": state}, lambda: slot.model == "new-pick")
+        assert agent_mode.pending_model(slot.key) is None
+        assert slots.model_sets == [(slot.key, "new-pick")]
 
     @pytest.mark.asyncio
     async def test_pending_question_pauses_an_attended_campaign(
@@ -679,7 +798,7 @@ class TestWatchdogLoop:
         cid = _campaign(auto_approve=True, max_cycles=30)
         _running(cid)
         _write_finding(cid, 1)
-        state = SimpleNamespace(_slots={})
+        state = FakeState()
 
         task = asyncio.ensure_future(h._watchdog_loop({"state": state}))
         try:
@@ -765,7 +884,7 @@ class TestWatchdogLoop:
             remove=AsyncMock(),
             update=AsyncMock(),
         )
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        monkeypatch.setattr(h, "_autonudge_instance", lambda *_: svc)
         cid = _campaign(auto_approve=True)
         _running(cid)
         _write_finding(cid, 1)
@@ -778,11 +897,35 @@ class TestWatchdogLoop:
             lambda: _status(cid) == h.CampaignStatus.FAILED and "failed" in sse.types(),
         )
         assert "stalled" in (h.get_campaign(cid) or {})["error_message"]
+        # Paused with the verdict marker before the status commits, removed after.
         svc.update.assert_awaited_once_with(
             terminating_loop.id, active=False, stopped_reason="campaign_failed"
         )
         svc.remove.assert_awaited_once_with(terminating_loop.id)
         assert "failed" in sse.types()
+
+    @pytest.mark.asyncio
+    async def test_a_settled_run_leaves_the_marker_the_gateway_stores_then_no_loop(
+        self, _isolate: Path, fast_watchdog, sse, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Against the level-37 view: the pause carries ``campaign_<status>``, the
+        gateway stores it as ``app:auto-research:campaign_<status>``, and the loop is
+        removed once the status has committed."""
+        monkeypatch.setattr(h, "_unresponsive_deadline", lambda _idle: 0)
+        cid = _campaign(auto_approve=True)
+        _running(cid)
+        _write_finding(cid, 1)
+        state = FakeState()
+        slot = worker_slot(state, cid)
+        slots, _grants, service = _with_nudges(monkeypatch, state)
+        loop = await service.add(slot_key=slot.key, message="run", idle_secs=60)
+        assert await _drive_watchdog(
+            {"state": state},
+            lambda: _status(cid) == h.CampaignStatus.FAILED and "failed" in sse.types(),
+        )
+        assert (loop.id, False, "campaign_failed") in slots.nudges(state).updates
+        assert loop.stopped_reason == "app:auto-research:campaign_failed"
+        assert service.get_by_slot(slot.key) is None
 
     @pytest.mark.asyncio
     async def test_a_busy_worker_slot_refreshes_liveness(
@@ -792,8 +935,8 @@ class TestWatchdogLoop:
         cid = _campaign(auto_approve=True)
         _running(cid)
         _write_finding(cid, 1)
-        slot = SimpleNamespace(_trust=True, running=True)
-        state = SimpleNamespace(_slots={f"research-{cid}": slot})
+        state = FakeState()
+        worker_slot(state, cid, running=True)
         # An already-expired deadline would settle the campaign on the second
         # poll — a running slot must keep it alive instead.
         assert await _drive_watchdog({"state": state}, lambda: polls["n"] >= 3)
@@ -1050,7 +1193,7 @@ class TestGrillExpandEndpoint:
                 _mk(
                     "POST",
                     "grill/expand",
-                    app=_app(auto_research_llm_pool=object()),
+                    app=_app(),
                     body={"question": "A properly long research question"},
                 )
             )
@@ -1061,6 +1204,52 @@ class TestGrillExpandEndpoint:
         assert nodes[0]["origin"] == ""
         assert nodes[0]["status"] == "open"
         assert nodes[0]["parent"] is None
+
+    @pytest.mark.asyncio
+    async def test_the_planner_is_a_one_shot_on_ctx_turns_for_the_caller(self, bound_ctx):
+        """The question planner runs as a tool-less one-shot (``ctx.turns``), charged
+        to the person whose click it answers (``on_behalf_of``)."""
+        bound_ctx.turns.reply = '[{"kind": "research", "text": "How is it limited?"}]'
+        req = _mk(
+            "POST",
+            "grill/expand",
+            app=_app(),
+            body={"question": "A properly long research question"},
+        )
+        resp = await h._handle_grill_expand(req)
+        assert [n["text"] for n in _body(resp)["nodes"]] == ["How is it limited?"]
+        (call,) = bound_ctx.turns.calls
+        assert call["label"] == "grill"
+        assert call["on_behalf_of"] is req
+        assert "UNTRUSTED" in call["prompt"]
+
+    @pytest.mark.asyncio
+    async def test_without_one_shot_turns_the_planner_is_unavailable(self, bound_ctx):
+        bound_ctx.turns = None
+        resp = await h._handle_grill_expand(
+            _mk(
+                "POST",
+                "grill/expand",
+                app=_app(),
+                body={"question": "A properly long research question"},
+            )
+        )
+        assert resp.status == 200
+        assert _body(resp)["nodes"] == []
+
+    @pytest.mark.asyncio
+    async def test_a_failing_one_shot_degrades_to_no_nodes(self, bound_ctx):
+        bound_ctx.turns.reply = RuntimeError("turn refused")
+        resp = await h._handle_grill_expand(
+            _mk(
+                "POST",
+                "grill/expand",
+                app=_app(),
+                body={"question": "A properly long research question"},
+            )
+        )
+        assert resp.status == 200
+        assert _body(resp)["nodes"] == []
 
     @pytest.mark.asyncio
     async def test_unknown_kind_becomes_research_and_blank_text_is_dropped(self):

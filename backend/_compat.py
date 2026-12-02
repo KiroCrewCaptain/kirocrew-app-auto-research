@@ -1,14 +1,16 @@
-"""Small platform helpers Research Lab used from ``kiro_crew.platform_compat``.
+"""Small platform helpers the built-in took from the gateway's ``platform_compat``.
 
-Restated because they are a few lines each and carry no policy of their own;
-the clock is the gateway's own when it has one (see ``_host.awake_now``).
-Bound in ``campaign/watchdog.py`` as ``platform_compat``, the built-in's name,
-so a test that stands in for the clock patches it the same way.
+The link checks are restated because they are a few lines each and carry no
+policy of their own; the clock is the backend SDK's ``awake_now`` (level 22),
+else ``time.monotonic``. Bound in ``campaign/watchdog.py`` as
+``platform_compat``, the built-in's name, so a test that stands in for the clock
+patches it the same way.
 """
 
 from __future__ import annotations
 
 import os
+import time
 
 from . import _host
 
@@ -44,5 +46,10 @@ def unlink_link_or_junction(path: str | os.PathLike) -> None:
     os.unlink(path)
 
 
-#: Now, on a clock that stands still while the host is suspended (the host's own).
-awake_now = _host.awake_now
+def awake_now() -> float:
+    """Seconds on a clock that stands still while the host sleeps (SDK), else monotonic."""
+    try:
+        clock = _host.require_sdk("awake_now")
+    except _host.HostCapabilityMissing:
+        return time.monotonic()
+    return float(clock())

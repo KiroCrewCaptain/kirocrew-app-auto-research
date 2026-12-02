@@ -22,8 +22,9 @@ Two guards, mirroring the DB module:
    ``mkdir`` / ``unlink`` in an ``async def`` fails here rather than in
    production;
 2. behavioural proof on the thread the IO ACTUALLY ran on, for the read path a
-   user hits most (the grill tree) and for the write path that leaves a file
-   behind (the knowledge-library export).
+   user hits most (the grill tree), for the findings read the knowledge-library
+   export makes and the record it keeps, and for the report file the artifact
+   export writes and reads back.
 """
 
 from __future__ import annotations
@@ -39,12 +40,14 @@ from unittest import mock
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import pytest_asyncio
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 
 from backend import handlers as h
-from backend.campaign import publication
+from backend.campaign import publication, storage
 from backend.campaign import workflow_mode as wm
+from host_seam_fakes import FakeGateway
 from workflow_seam_helpers import bind_workflows
 
 BASE = "/api/apps/auto-research"
@@ -94,7 +97,15 @@ def _isolate(tmp_path: Path):
 
 @pytest.fixture(autouse=True)
 def _no_autonudge(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(h, "_autonudge_instance", lambda: None)
+    monkeypatch.setattr(h, "_autonudge_instance", lambda *_: None)
+
+
+@pytest_asyncio.fixture
+async def gateway(bound_ctx):
+    """The two declared host routes on a loopback server, bound to the context."""
+    async with FakeGateway() as gw:
+        gw.bind(bound_ctx)
+        yield gw
 
 
 def _app(**keys: Any) -> web.Application:
@@ -184,7 +195,9 @@ class TestStaticRatchet:
             "_poll_workflow_campaign",
             "_watchdog_loop",
             "_launch_loop",
-            "_write_knowledge_copy",
+            "_add_findings_to_knowledge",
+            "_publish_report_artifact",
+            "_live_report_slug",
         } <= scanned
         assert not violations, (
             "filesystem call(s) on the event loop (offload via asyncio.to_thread "
@@ -254,33 +267,31 @@ class TestGrillTreeReadsOffLoop:
 
 
 class TestKnowledgeExportIoOffLoop:
-    def _state(self, existing: dict | None = None) -> MagicMock:
-        store = MagicMock()
-        store.get_source_by_uri.return_value = existing
-        store.add_source.return_value = {"id": 1}
-        return MagicMock(knowledge_store=store)
-
     @pytest.mark.asyncio
-    async def test_findings_read_and_sanitized_write_run_off_the_event_loop(
-        self, _isolate: Path, monkeypatch: pytest.MonkeyPatch
+    async def test_findings_read_and_source_record_run_off_the_event_loop(
+        self, _isolate: Path, monkeypatch: pytest.MonkeyPatch, gateway
     ):
-        cid = "aaaa0004"
-        d = h.RESEARCH_DIR / cid
-        d.mkdir(parents=True)
-        findings = d / "FINDINGS.md"
+        cid = h.create_campaign({"question": "q?"})["id"]
+        findings = h._campaign_dir(cid) / "FINDINGS.md"
         findings.write_text("# findings\n")
-        sanitized = d / "findings_for_knowledge.md"
         reads: list[str] = []
-        writes: list[str] = []
         _spy(monkeypatch, "read_text", findings, reads)
-        _spy(monkeypatch, "write_text", sanitized, writes)
-        app = _app(state=self._state(), knowledge_pipeline=MagicMock(ingest=AsyncMock()))
+        records: list[str] = []
+        real_record = storage.record_knowledge_source_id
 
-        await h._handle_to_knowledge(_mk("x/to-knowledge", app=app, match={"id": cid}))
+        def _record(campaign_id: str, source_id: str | None) -> bool:
+            records.append(threading.current_thread().name)
+            return real_record(campaign_id, source_id)
 
-        assert sanitized.exists(), "the sanitized copy must still be written"
+        monkeypatch.setattr(storage, "record_knowledge_source_id", _record)
+
+        resp = await h._handle_to_knowledge(_mk("x/to-knowledge", app=_app(), match={"id": cid}))
+
+        assert resp.status == 201
+        (upload,) = gateway.of("ingest")
+        assert "# findings" in upload["content"], "the scrubbed findings must still be sent"
         assert reads and all(t != "MainThread" for t in reads)
-        assert writes and all(t != "MainThread" for t in writes)
+        assert records and all(t != "MainThread" for t in records)
 
     @pytest.mark.asyncio
     async def test_absent_findings_is_still_a_404(self, _isolate: Path):
@@ -298,14 +309,14 @@ class TestWriteHelperDeletionRace:
     def test_write_text_does_not_resurrect_a_deleted_campaign_dir(self, tmp_path: Path):
         """A concurrent campaign deletion must keep winning.
 
-        ``_handle_to_knowledge`` and ``_poll_workflow_campaign`` both write into
-        an existing campaign directory. If the off-loop write helper created
-        missing parents, a DELETE racing the write would have its directory
-        silently recreated and the deleted campaign's data resurrected (and
-        possibly ingested). The helper must surface the missing directory
-        instead, exactly as the pre-offload inline ``write_text`` did.
+        ``_poll_workflow_campaign`` writes into an existing campaign directory. If
+        the off-loop write helper created missing parents, a DELETE racing the
+        write would have its directory silently recreated and the deleted
+        campaign's data resurrected (and possibly exported). The helper must
+        surface the missing directory instead, exactly as the pre-offload inline
+        ``write_text`` did.
         """
-        gone = tmp_path / "deleted-campaign" / "findings_for_knowledge.md"
+        gone = tmp_path / "deleted-campaign" / "FINDINGS.md"
 
         with pytest.raises(FileNotFoundError):
             h._write_text(gone, "stale findings")
@@ -336,9 +347,8 @@ class TestGuardOrderBeforeRead:
 
     @pytest.mark.asyncio
     async def test_to_artifact_orphaned_row_still_404s_with_unreadable_findings(
-        self, _isolate: Path, monkeypatch: pytest.MonkeyPatch
+        self, _isolate: Path, gateway
     ):
-        monkeypatch.setattr(h, "_HAS_ARTIFACTS", True)
         cid = "aaaa0007"
         d = h.RESEARCH_DIR / cid
         (d / "FINDINGS.md").mkdir(parents=True)  # exists, but unreadable as a file
@@ -499,27 +509,48 @@ class TestWorkflowRunFileOffLoop:
         assert all(t != loop_thread for ts in calls.values() for t in ts), calls
 
 
-class TestKnowledgeCopyUriOffLoop:
-    """``_write_knowledge_copy`` must resolve the URI it returns in a worker.
+class TestReportFileOffLoop:
+    """The artifact export's report file is written, resolved and probed in a worker.
 
-    The write already runs in a worker, but the ``Path.resolve()`` behind
-    ``_knowledge_uri`` sits in a sync helper, where the static ratchet above
-    cannot see it; this records the thread the resolve actually ran on.
+    ``_write_report_file`` and the ``is_file`` / ``realpath`` probes behind
+    ``_live_report_slug`` sit in sync helpers or are handed to a worker, where the
+    static ratchet above cannot see them; this records the thread each one ran on.
     """
 
     @pytest.mark.asyncio
-    async def test_uri_resolve_runs_off_the_event_loop(
-        self, _isolate: Path, monkeypatch: pytest.MonkeyPatch
+    async def test_the_report_write_runs_off_the_event_loop(
+        self, _isolate: Path, monkeypatch: pytest.MonkeyPatch, gateway
     ):
-        d = h.RESEARCH_DIR / "aaaa0008"
-        d.mkdir(parents=True)
-        copy = publication._knowledge_copy(d)
-        expected = str(copy.resolve())
-        resolves: list[str] = []
-        _spy(monkeypatch, "resolve", copy, resolves)
+        cid = h.create_campaign({"question": "q?"})["id"]
+        writes: list[int] = []
+        real_write = publication._write_report_file
 
-        uri = await publication._write_knowledge_copy(d, "# findings\n")
+        def _write(path: Path, html: str) -> str:
+            writes.append(threading.get_ident())
+            return real_write(path, html)
 
-        assert uri == expected, "the returned URI must be unchanged"
-        assert copy.read_text() == "# findings\n", "the scrubbed copy must still be written"
-        assert resolves and all(t != "MainThread" for t in resolves), resolves
+        monkeypatch.setattr(publication, "_write_report_file", _write)
+        loop_thread = threading.get_ident()
+
+        slug, _name, regenerated = await publication._publish_report_artifact(
+            cid, "q?", "<p>report</p>", None
+        )
+
+        assert slug and regenerated is False
+        assert publication.report_file(cid).read_text(encoding="utf-8") == "<p>report</p>"
+        assert writes and all(t != loop_thread for t in writes), writes
+
+    @pytest.mark.asyncio
+    async def test_the_status_probe_reads_the_report_file_off_the_event_loop(
+        self, _isolate: Path, monkeypatch: pytest.MonkeyPatch, gateway
+    ):
+        cid = h.create_campaign({"question": "q?"})["id"]
+        slug, _name, _regenerated = await publication._publish_report_artifact(
+            cid, "q?", "<p>report</p>", None
+        )
+        report = publication.report_file(cid)
+        probes: list[str] = []
+        _spy(monkeypatch, "is_file", report, probes)
+
+        assert await publication._live_report_slug(slug, cid) == slug
+        assert probes and all(t != "MainThread" for t in probes), probes
