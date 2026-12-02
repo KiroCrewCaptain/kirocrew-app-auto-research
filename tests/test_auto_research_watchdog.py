@@ -1,6 +1,15 @@
 """The auto_research watchdog: the unresponsive deadline, the cycle-file and finding
-helpers it reads, and terminal settlement (the stop tombstone, cancellation and
-durable loop removal). ``test_auto_research.py`` heads the suite and lists its parts.
+helpers it reads, terminal settlement (the stop tombstone, cancellation and loop
+removal), and the worker's grant and loop through the public seams.
+``test_auto_research.py`` heads the suite and lists its parts.
+
+The worker's chat slot, its AutoNudge loop and its auto-approve grant are the fakes
+of ``host_seam_fakes.py``, which answer the way ``ctx.chat_slots`` and
+``ctx.auto_approve`` do: the AutoNudge view lists only loops on live slots the app
+owns, a verdict marker is stored as ``app:auto-research:campaign_<status>``, a plain
+pause records ``manual``, and a revival applies only to a ``manual`` or
+``app_disabled`` stop. ``FakeAutoNudge`` is the gateway's own store, through which a
+test puts a host-side stop (a stand-down, a disable, a spent bound) on a loop.
 """
 
 from __future__ import annotations
@@ -11,12 +20,14 @@ import logging
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 from auto_research_helpers import isolate_fixture  # noqa: F401 - fixture
+from host_seam_fakes import STOP_REASONS, FakeSlot, FakeState, bound_seams, worker_slot
 from synthetic_credentials_helpers import github_classic
 
+from backend.campaign import agent_mode, storage
 from backend.handlers import (
     CampaignStatus,
     create_campaign,
@@ -26,6 +37,49 @@ from backend.handlers import (
 from kiro_crew.testing.clock import ManualClock
 from kiro_crew.testing.fixtures import one_pool_thread  # noqa: F401 (fixture)
 from kiro_crew.testing.wait import async_wait_until, await_until, default_timeout, finished
+
+#: How the gateway stores this app's verdict marker on a paused loop.
+_MARKER = "app:auto-research:"
+
+
+def _worker(monkeypatch, h, cid: str, *, legacy: bool = False, record: bool = True, **fields):
+    """A live worker slot for campaign *cid*, and the AutoNudge view over its state.
+
+    The view is the one ``ctx.chat_slots.nudges(state)`` answers, and it is what the
+    app's ``_autonudge_instance`` resolves to with or without the state argument.
+    With *record* the campaign row names the slot's key, as a launch records it.
+    """
+    slots, grants, svc = bound_seams()
+    state = FakeState()
+    slot = worker_slot(state, cid, legacy=legacy, **fields)
+    if record:
+        storage.record_worker_slot_key(cid, slot.key)
+    view = slots.nudges(state)
+    monkeypatch.setattr(h, "_autonudge_instance", lambda *_: view)
+    return SimpleNamespace(
+        state=state, slot=slot, key=slot.key, view=view, svc=svc, grants=grants, slots=slots
+    )
+
+
+def _running_campaign(**config) -> str:
+    cfg = {"question": "Research a sufficiently detailed question here", "sources": ["web"]}
+    cfg.update(config)
+    cid = create_campaign(cfg)["id"]
+    update_campaign_status(cid, CampaignStatus.RUNNING)
+    return cid
+
+
+def _backdate(h, cid: str, started_at: float) -> None:
+    db = h._get_db()
+    db.execute("UPDATE campaigns SET started_at=? WHERE id=?", (started_at, cid))
+    db.commit()
+    db.close()
+
+
+def _revivals(view) -> list[str]:
+    """The loop ids the app asked the gateway to revive."""
+    return [loop_id for loop_id, active, _reason in view.updates if active is True]
+
 
 # --- Watchdog unresponsive grace ---
 
@@ -70,54 +124,33 @@ class TestWatchdogFailureStandDown:
     campaign instead of reviving the loop like an app-disable pause."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "reason_name", ["CONSECUTIVE_FAILURE_REASON", "SESSION_START_FAILURE_REASON"]
-    )
+    @pytest.mark.parametrize("reason_name", ["consecutive_failures", "session_start_failures"])
     async def test_stand_down_settles_campaign_instead_of_reviving(
-        self, _isolate: Path, tmp_path: Path, monkeypatch, reason_name: str
+        self, _isolate: Path, monkeypatch, reason_name: str
     ):
-        from kiro_crew import autonudge
         from backend import handlers as h
-        from kiro_crew.autonudge import AutoNudgeService
 
-        reason = getattr(autonudge, reason_name)
-        svc = AutoNudgeService(base_dir=tmp_path / "autonudge")
-        await svc.start()
-        try:
-            campaign = create_campaign(
-                {
-                    "question": "Research a sufficiently detailed question here",
-                    "sources": ["web"],
-                }
-            )
-            cid = campaign["id"]
-            update_campaign_status(cid, CampaignStatus.RUNNING)
-            slot_key = f"research-{cid}"
-            loop = await svc.add(slot_key=slot_key, message="run", idle_secs=60)
-            loop.consecutive_failed_cycles = 5
-            loop.consecutive_start_failures = 3
-            await svc.update(loop.id, active=False, stopped_reason=reason)
+        cid = _running_campaign()
+        w = _worker(monkeypatch, h, cid)
+        loop = await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        # The gateway's own stand-down, recorded on its store.
+        await w.svc.update(loop.id, active=False, stopped_reason=STOP_REASONS[reason_name])
+        monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
+        _drive_watchdog_polls(monkeypatch, h)
 
-            monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
-            monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
-            _drive_watchdog_polls(monkeypatch, h)
-            slot = SimpleNamespace(_trust=True, running=False)
-            await h._watchdog_loop({"state": SimpleNamespace(_slots={slot_key: slot})})
+        await h._watchdog_loop({"state": w.state})
 
-            settled = get_campaign(cid)
-            assert settled["status"] == CampaignStatus.FAILED
-            assert "stood down" in (settled["error_message"] or "")
-            # Revival would have reset the streak and armed another doomed
-            # cycle; the spent loop is removed instead.
-            assert svc.get_by_slot(slot_key) is None
-            assert loop.active is False
-            assert loop.consecutive_failed_cycles == 5
-        finally:
-            svc.stop()
+        settled = get_campaign(cid)
+        assert settled["status"] == CampaignStatus.FAILED
+        assert "stood down" in (settled["error_message"] or "")
+        # Revival would have reset the streak and armed another doomed cycle;
+        # the spent loop is removed instead.
+        assert w.svc.get_by_slot(w.key) is None
+        assert loop.active is False
+        assert _revivals(w.view) == []
 
     def test_stand_down_with_done_marker_is_still_a_failure(self, _isolate: Path):
         from backend.handlers import _stalled_campaign_verdict
-        from kiro_crew.autonudge import CONSECUTIVE_FAILURE_REASON
 
         cid = "a1b2c3d4"
         findings = _isolate / "research" / cid / "findings"
@@ -127,36 +160,39 @@ class TestWatchdogFailureStandDown:
         (_isolate / "research" / cid / "worker_done.json").write_text('{"reason": "old"}')
 
         status, message = _stalled_campaign_verdict(
-            cid, [finding], stopped_reason=CONSECUTIVE_FAILURE_REASON
+            cid, [finding], stopped_reason=STOP_REASONS["consecutive_failures"]
         )
 
         assert status == CampaignStatus.FAILED
         assert "stood down" in (message or "")
 
+    def test_the_stand_down_reasons_are_the_gateways_names(self):
+        assert agent_mode.stop_directive_reason() == STOP_REASONS["stop_directive"]
+        assert agent_mode.failure_standdown_reasons() == {
+            STOP_REASONS["consecutive_failures"],
+            STOP_REASONS["session_start_failures"],
+        }
+
     @pytest.mark.asyncio
-    async def test_launch_clears_a_stand_down_record(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("legacy", [False, True], ids=["app-key", "legacy-key"])
+    async def test_launch_clears_a_stand_down_record(self, monkeypatch, legacy):
         """A resumed run must not inherit the previous run's stand-down, which
         the watchdog would otherwise settle as this run's failure."""
         from backend import handlers as h
-        from kiro_crew.autonudge import SESSION_START_FAILURE_REASON, AutoNudgeService
 
-        svc = AutoNudgeService(base_dir=tmp_path / "autonudge")
-        await svc.start()
-        try:
-            stood_down = await svc.add(slot_key="research-a1b2c3d4", message="run", idle_secs=60)
-            await svc.update(
-                stood_down.id, active=False, stopped_reason=SESSION_START_FAILURE_REASON
-            )
-            other = await svc.add(slot_key="research-0badc0de", message="other", idle_secs=60)
-            monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
-            monkeypatch.setattr(h, "_clear_worker_done_marker", lambda _cid: None)
+        w = _worker(monkeypatch, h, "a1b2c3d4", legacy=legacy, record=False)
+        stood_down = await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        await w.svc.update(
+            stood_down.id, active=False, stopped_reason=STOP_REASONS["session_start_failures"]
+        )
+        other_slot = worker_slot(w.state, "0badc0de")
+        other = await w.svc.add(slot_key=other_slot.key, message="other", idle_secs=60)
+        monkeypatch.setattr(h, "_clear_worker_done_marker", lambda _cid: None)
 
-            await h._launch_loop(SimpleNamespace(app={}), "a1b2c3d4")
+        await h._launch_loop(SimpleNamespace(app={}), "a1b2c3d4")
 
-            assert svc.get_by_slot("research-a1b2c3d4") is None
-            assert svc.list_all() == [other]
-        finally:
-            svc.stop()
+        assert w.svc.get_by_slot(w.key) is None
+        assert w.svc.list_all() == [other]
 
 
 class TestWatchdogStopTombstone:
@@ -203,16 +239,13 @@ class TestWatchdogStopTombstone:
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("one_pool_thread")
-    async def test_cancellation_waits_for_persisted_loop_removal(self, tmp_path, monkeypatch):
-        """Shutdown cannot split terminal status from durable loop cleanup."""
+    async def test_cancellation_waits_for_persisted_loop_removal(self, monkeypatch):
+        """Shutdown cannot split terminal status from loop cleanup."""
         from backend import handlers as h
-        from kiro_crew.autonudge import AutoNudgeService
 
         cid = "a1b2c3d4"
-        svc = AutoNudgeService(base_dir=tmp_path)
-        await svc.start()
-        loop = await svc.add(slot_key=f"research-{cid}", message="watch", idle_secs=60)
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        w = _worker(monkeypatch, h, cid, record=False)
+        loop = await w.svc.add(slot_key=w.key, message="watch", idle_secs=60)
         monkeypatch.setattr(
             h,
             "_stalled_campaign_verdict",
@@ -234,15 +267,15 @@ class TestWatchdogStopTombstone:
             h._settle_campaign_from_watchdog(cid, [], {}, {}, observed_started_at=1.0)
         )
         pending_at_removal: list[bool] = []
-        real_remove = svc.remove
+        real_remove = w.svc.remove
 
-        async def _remove(loop_id: str) -> None:
+        async def _remove(loop_id: str, *, stop_reason: str = "") -> bool:
             # The removal starts after the release, which follows the cancel, so the
             # cancel has been delivered to the settlement task by the time it runs.
             pending_at_removal.append(not task.done())
-            await real_remove(loop_id)
+            return await real_remove(loop_id, stop_reason=stop_reason)
 
-        monkeypatch.setattr(svc, "remove", _remove)
+        monkeypatch.setattr(w.svc, "remove", _remove)
         await async_wait_until(
             status_write_started.is_set,
             describe=lambda: "the terminal status write never started",
@@ -254,17 +287,14 @@ class TestWatchdogStopTombstone:
             await await_until(task, what="the cancelled settlement finishing")
 
         assert pending_at_removal == [True]
-        assert svc.get_by_slot(f"research-{cid}") is None
-        assert loop.id not in svc._timers
-        svc.stop()
-
-        restored = AutoNudgeService(base_dir=tmp_path)
-        await restored.start()
-        assert restored.get_by_slot(f"research-{cid}") is None
-        restored.stop()
+        assert w.svc.get_by_slot(w.key) is None
+        # The loop was paused with the run's verdict before the status committed,
+        # so a crash between the two leaves a loop the gateway will not revive.
+        assert loop.active is False
+        assert loop.stopped_reason == f"{_MARKER}campaign_stopped"
 
     @pytest.mark.asyncio
-    async def test_slow_settlement_cannot_remove_resumed_replacement(self, tmp_path, monkeypatch):
+    async def test_slow_settlement_cannot_remove_resumed_replacement(self, monkeypatch):
         """Terminal cleanup is bound to the loop that produced the signal.
 
         Once terminal status is visible, Resume may replace the old slot-bound
@@ -272,14 +302,10 @@ class TestWatchdogStopTombstone:
         must not re-resolve the slot and remove that replacement.
         """
         from backend import handlers as h
-        from kiro_crew.autonudge import AutoNudgeService
 
         cid = "a1b2c3d4"
-        slot_key = f"research-{cid}"
-        svc = AutoNudgeService(base_dir=tmp_path)
-        await svc.start()
-        old_loop = await svc.add(slot_key=slot_key, message="old run", idle_secs=60)
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        w = _worker(monkeypatch, h, cid, record=False)
+        old_loop = await w.svc.add(slot_key=w.key, message="old run", idle_secs=60)
         monkeypatch.setattr(
             h,
             "_stalled_campaign_verdict",
@@ -307,29 +333,24 @@ class TestWatchdogStopTombstone:
             describe=lambda: "the terminal status write never started",
         )
 
-        replacement = await svc.add(
-            slot_key=slot_key,
-            message="resumed run",
-            idle_secs=60,
-        )
+        # The Resume's arm replaces the old loop on the same slot, as the
+        # gateway's arm does.
+        replacement = await w.svc.add(slot_key=w.key, message="resumed run", idle_secs=60)
         assert replacement.id != old_loop.id
         release_status_write.set()
         await await_until(settlement, what="the terminal settlement")
 
-        assert svc.get_by_slot(slot_key) is replacement
-        svc.stop()
+        assert w.svc.get_by_slot(w.key) is replacement
+        assert replacement.active is True
 
     @pytest.mark.asyncio
-    async def test_cancellation_propagates_after_status_write_failure(self, tmp_path, monkeypatch):
+    async def test_cancellation_propagates_after_status_write_failure(self, monkeypatch):
         """A failed status write cannot swallow watchdog shutdown."""
         from backend import handlers as h
-        from kiro_crew.autonudge import AutoNudgeService
 
         cid = "a1b2c3d4"
-        svc = AutoNudgeService(base_dir=tmp_path)
-        await svc.start()
-        loop = await svc.add(slot_key=f"research-{cid}", message="watch", idle_secs=60)
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        w = _worker(monkeypatch, h, cid, record=False)
+        loop = await w.svc.add(slot_key=w.key, message="watch", idle_secs=60)
         monkeypatch.setattr(
             h,
             "_stalled_campaign_verdict",
@@ -364,13 +385,13 @@ class TestWatchdogStopTombstone:
         with pytest.raises(asyncio.CancelledError):
             await await_until(task, what="the cancelled settlement finishing")
 
-        # A non-terminal campaign keeps its loop so restart can retry settling.
-        assert svc.get_by_slot(f"research-{cid}") is loop
-        svc.stop()
+        # A non-terminal campaign keeps its loop so a later poll can retry settling.
+        assert w.svc.get_by_slot(w.key) is loop
+        assert w.svc.removed == []
 
     @pytest.mark.asyncio
     async def test_settlement_failure_is_logged_without_replacing_cancellation(
-        self, tmp_path, monkeypatch, caplog
+        self, monkeypatch, caplog
     ):
         """The watchdog reports a settlement failure it swallowed during shutdown.
 
@@ -381,13 +402,10 @@ class TestWatchdogStopTombstone:
         later refactor of it) cannot silently drop the reporting path.
         """
         from backend import handlers as h
-        from kiro_crew.autonudge import AutoNudgeService
 
         cid = "a1b2c3d4"
-        svc = AutoNudgeService(base_dir=tmp_path)
-        await svc.start()
-        await svc.add(slot_key=f"research-{cid}", message="watch", idle_secs=60)
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        w = _worker(monkeypatch, h, cid, record=False)
+        await w.svc.add(slot_key=w.key, message="watch", idle_secs=60)
         monkeypatch.setattr(
             h,
             "_stalled_campaign_verdict",
@@ -414,52 +432,31 @@ class TestWatchdogStopTombstone:
             describe=lambda: "the terminal status write never started",
         )
 
-        try:
-            task.cancel()
-            release_status_write.set()
-            with caplog.at_level(logging.ERROR, logger=h.__name__):
-                with pytest.raises(asyncio.CancelledError):
-                    await await_until(task, what="the cancelled settlement finishing")
+        task.cancel()
+        release_status_write.set()
+        with caplog.at_level(logging.ERROR, logger=h.__name__):
+            with pytest.raises(asyncio.CancelledError):
+                await await_until(task, what="the cancelled settlement finishing")
 
-            failure_records = [
-                r
-                for r in caplog.records
-                if "terminal settlement failed during shutdown" in r.getMessage()
-            ]
-            assert failure_records, "the swallowed settlement failure must be logged"
-            assert (
-                failure_records[0].exc_info is not None
-            ), "the log record must carry the worker failure's traceback"
-        finally:
-            svc.stop()
+        failure_records = [
+            r for r in caplog.records if "terminal settlement failed during shutdown" in r.getMessage()
+        ]
+        assert failure_records, "the swallowed settlement failure must be logged"
+        assert (
+            failure_records[0].exc_info is not None
+        ), "the log record must carry the worker failure's traceback"
 
     @pytest.mark.asyncio
-    async def test_partial_terminal_persistence_still_removes_durable_loop(
+    async def test_partial_terminal_persistence_still_removes_the_loop(
         self, _isolate: Path, monkeypatch
     ):
         """A terminal SQLite commit cannot retain a restartable loop."""
         from backend import handlers as h
-        from kiro_crew.autonudge import AutoNudgeService
 
-        campaign = create_campaign(
-            {
-                "question": "Research a sufficiently detailed question here",
-                "sources": ["web"],
-            }
-        )
-        cid = campaign["id"]
-        update_campaign_status(cid, CampaignStatus.RUNNING)
+        cid = _running_campaign()
         observed_started_at = get_campaign(cid)["started_at"]
-
-        store = _isolate / "autonudge"
-        svc = AutoNudgeService(base_dir=store)
-        await svc.start()
-        loop = await svc.add(
-            slot_key=f"research-{cid}",
-            message="watch",
-            idle_secs=60,
-        )
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        w = _worker(monkeypatch, h, cid)
+        loop = await w.svc.add(slot_key=w.key, message="watch", idle_secs=60)
         monkeypatch.setattr(
             h,
             "_stalled_campaign_verdict",
@@ -491,60 +488,38 @@ class TestWatchdogStopTombstone:
         assert get_campaign(cid)["status"] == CampaignStatus.STOPPED
         status_payload = json.loads((h._campaign_dir(cid) / "status.json").read_text())
         assert status_payload["status"] == CampaignStatus.RUNNING
-        assert svc.get_by_slot(f"research-{cid}") is None
-        assert loop.id not in svc._timers
+        assert w.svc.get_by_slot(w.key) is None
+        assert w.svc.removed == [(loop.id, "")]
         assert last_counts == {}
         assert last_ts == {}
         assert events == []
-        svc.stop()
-
-        restored = AutoNudgeService(base_dir=store)
-        await restored.start()
-        assert restored.get_by_slot(f"research-{cid}") is None
-        restored.stop()
 
     @pytest.mark.asyncio
     async def test_transient_terminal_loop_removal_is_retried(self, _isolate: Path, monkeypatch):
-        """A transient final store failure is retried to durable removal."""
+        """A transient store failure on the final removal is retried to removal."""
         from backend import handlers as h
-        from kiro_crew.autonudge import AutoNudgeService
 
-        campaign = create_campaign(
-            {
-                "question": "Research a sufficiently detailed question here",
-                "sources": ["web"],
-            }
-        )
-        cid = campaign["id"]
-        update_campaign_status(cid, CampaignStatus.RUNNING)
+        cid = _running_campaign()
         observed_started_at = get_campaign(cid)["started_at"]
-
-        store = _isolate / "autonudge"
-        svc = AutoNudgeService(base_dir=store)
-        await svc.start()
-        await svc.add(
-            slot_key=f"research-{cid}",
-            message="watch",
-            idle_secs=60,
-        )
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        w = _worker(monkeypatch, h, cid)
+        await w.svc.add(slot_key=w.key, message="watch", idle_secs=60)
         monkeypatch.setattr(
             h,
             "_stalled_campaign_verdict",
             lambda _cid, _files, *, stopped_reason="": (CampaignStatus.STOPPED, None),
         )
 
-        real_write_state = svc._write_state
+        real_remove = w.svc.remove
         removal_failed = False
 
-        def _fail_first_removal(payload: dict) -> None:
+        async def _fail_first_removal(loop_id: str, *, stop_reason: str = "") -> bool:
             nonlocal removal_failed
-            if not payload["loops"] and not removal_failed:
+            if not removal_failed:
                 removal_failed = True
                 raise OSError("autonudge store unavailable")
-            real_write_state(payload)
+            return await real_remove(loop_id, stop_reason=stop_reason)
 
-        monkeypatch.setattr(svc, "_write_state", _fail_first_removal)
+        monkeypatch.setattr(w.svc, "remove", _fail_first_removal)
 
         await h._settle_campaign_from_watchdog(
             cid,
@@ -556,58 +531,35 @@ class TestWatchdogStopTombstone:
 
         assert removal_failed
         assert get_campaign(cid)["status"] == CampaignStatus.STOPPED
-        assert svc.get_by_slot(f"research-{cid}") is None
-        svc.stop()
-
-        restored = AutoNudgeService(base_dir=store)
-        await restored.start()
-        assert restored.get_by_slot(f"research-{cid}") is None
-        restored.stop()
+        assert w.svc.get_by_slot(w.key) is None
 
     @pytest.mark.asyncio
-    async def test_exhausted_terminal_loop_removal_stays_inactive_after_restart(
+    async def test_exhausted_terminal_loop_removal_leaves_an_unrevivable_loop(
         self, _isolate: Path, monkeypatch
     ):
-        """A terminal cleanup failure cannot leave restartable persisted work."""
+        """A terminal cleanup failure cannot leave a loop that schedules another turn:
+        the loop keeps the verdict marker it was paused with, which the gateway never
+        revives."""
         from backend import handlers as h
-        from kiro_crew.autonudge import AutoNudgeService
 
-        campaign = create_campaign(
-            {
-                "question": "Research a sufficiently detailed question here",
-                "sources": ["web"],
-            }
-        )
-        cid = campaign["id"]
-        update_campaign_status(cid, CampaignStatus.RUNNING)
+        cid = _running_campaign()
         observed_started_at = get_campaign(cid)["started_at"]
-
-        store = _isolate / "autonudge"
-        svc = AutoNudgeService(base_dir=store)
-        await svc.start()
-        loop = await svc.add(
-            slot_key=f"research-{cid}",
-            message="watch",
-            idle_secs=60,
-        )
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        w = _worker(monkeypatch, h, cid)
+        loop = await w.svc.add(slot_key=w.key, message="watch", idle_secs=60)
         monkeypatch.setattr(
             h,
             "_stalled_campaign_verdict",
             lambda _cid, _files, *, stopped_reason="": (CampaignStatus.STOPPED, None),
         )
 
-        real_write_state = svc._write_state
         removal_attempts = 0
 
-        def _fail_every_removal(payload: dict) -> None:
+        async def _fail_every_removal(loop_id: str, *, stop_reason: str = "") -> bool:
             nonlocal removal_attempts
-            if not payload["loops"]:
-                removal_attempts += 1
-                raise OSError("autonudge store unavailable")
-            real_write_state(payload)
+            removal_attempts += 1
+            raise OSError("autonudge store unavailable")
 
-        monkeypatch.setattr(svc, "_write_state", _fail_every_removal)
+        monkeypatch.setattr(w.svc, "remove", _fail_every_removal)
 
         last_counts = {cid: 0}
         last_ts = {cid: 1.0}
@@ -622,23 +574,14 @@ class TestWatchdogStopTombstone:
 
         assert removal_attempts == h._TERMINAL_LOOP_REMOVAL_ATTEMPTS
         assert get_campaign(cid)["status"] == CampaignStatus.STOPPED
-        retained = svc.get_by_slot(f"research-{cid}")
-        assert retained is not None
-        assert retained.id == loop.id
+        retained = w.svc.get_by_slot(w.key)
+        assert retained is loop
         assert retained.active is False
-        assert retained.id not in svc._timers
+        assert retained.stopped_reason == f"{_MARKER}campaign_stopped"
+        assert await w.view.update(loop.id, active=True) is None
+        assert retained.active is False
         assert last_counts == {}
         assert last_ts == {}
-        svc.stop()
-
-        restored = AutoNudgeService(base_dir=store)
-        await restored.start()
-        restored_loop = restored.get_by_slot(f"research-{cid}")
-        assert restored_loop is not None
-        assert restored_loop.id == loop.id
-        assert restored_loop.active is False
-        assert restored_loop.id not in restored._timers
-        restored.stop()
 
     @pytest.mark.asyncio
     async def test_new_run_defers_stale_tombstone_without_rearming(
@@ -646,93 +589,56 @@ class TestWatchdogStopTombstone:
     ):
         """A resume gets one poll for launch to remove prior-run stop evidence."""
         from backend import handlers as h
-        from kiro_crew.autonudge import AUTONUDGE_STOP_REASON
 
-        campaign = create_campaign(
-            {
-                "question": "Research a sufficiently detailed question here",
-                "sources": ["web"],
-            }
-        )
-        cid = campaign["id"]
-        update_campaign_status(cid, CampaignStatus.RUNNING)
+        cid = _running_campaign()
         findings = _isolate / "research" / cid / "findings"
         findings.mkdir(parents=True, exist_ok=True)
         findings.joinpath("cycle_001.json").write_text(
             json.dumps({"summary": "prior run synthesis", "verification": None})
         )
-
-        stale_loop = SimpleNamespace(
-            id="stale-stop",
-            slot_key=f"research-{cid}",
-            active=False,
-            stopped_reason=AUTONUDGE_STOP_REASON,
-        )
-        svc = MagicMock()
-        # _launch_loop removes the stale record between the first and second
-        # watchdog polls in the production race this test models.
-        svc.get_by_slot.side_effect = [stale_loop, None]
-        svc.update = AsyncMock()
-        svc.remove = AsyncMock()
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        w = _worker(monkeypatch, h, cid)
+        stale = await w.svc.add(slot_key=w.key, message="old run", idle_secs=60)
+        await w.svc.update(stale.id, active=False, stopped_reason=STOP_REASONS["stop_directive"])
         monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
 
-        _drive_watchdog_polls(monkeypatch, h)
-        slot = SimpleNamespace(_trust=True, running=False)
-        state = SimpleNamespace(_slots={f"research-{cid}": slot})
+        def _launch_catches_up(poll: int) -> None:
+            # _launch_loop removes the stale record between the first and second
+            # watchdog polls in the production race this test models.
+            if poll == 2:
+                w.svc.loops.pop(stale.id)
 
-        await finished(h._watchdog_loop({"state": state}), "the watchdog loop")
+        _drive_watchdog_polls(monkeypatch, h, on_poll=_launch_catches_up)
+
+        await finished(h._watchdog_loop({"state": w.state}), "the watchdog loop")
 
         assert get_campaign(cid)["status"] == CampaignStatus.RUNNING
-        svc.update.assert_not_awaited()
-        svc.remove.assert_not_awaited()
+        assert w.view.updates == []
+        assert w.svc.removed == []
 
     @pytest.mark.asyncio
     async def test_settles_on_first_safe_poll_without_rearming(self, _isolate: Path, monkeypatch):
         """A stop tombstone waits for the worker turn, then outranks expiry
         handling instead of being revived like an app-disable pause."""
         from backend import handlers as h
-        from kiro_crew.autonudge import AUTONUDGE_STOP_REASON
 
-        campaign = create_campaign(
-            {
-                "question": "Research a sufficiently detailed question here",
-                "sources": ["web"],
-            }
-        )
-        cid = campaign["id"]
-        update_campaign_status(cid, CampaignStatus.RUNNING)
+        cid = _running_campaign()
         # The watchdog reads the clock installed on its module; the run started one
         # second past the trust TTL on that clock.
         clock = ManualClock()
         clock.install(monkeypatch, h.watchdog)
-        db = h._get_db()
-        db.execute(
-            "UPDATE campaigns SET started_at=? WHERE id=?",
-            (clock.time() - h._TRUST_TTL_SECS - 1, cid),
-        )
-        db.commit()
-        db.close()
+        _backdate(h, cid, clock.time() - h._TRUST_TTL_SECS - 1)
         findings = _isolate / "research" / cid / "findings"
         findings.mkdir(parents=True, exist_ok=True)
         findings.joinpath("cycle_001.json").write_text(
             json.dumps({"summary": "final synthesis", "verification": None})
         )
 
-        loop = SimpleNamespace(
-            id="loop-stop",
-            slot_key=f"research-{cid}",
-            active=False,
-            stopped_reason=AUTONUDGE_STOP_REASON,
-        )
-        svc = MagicMock()
-        svc.get_by_slot.return_value = loop
-        svc.update = AsyncMock()
-        svc.remove = AsyncMock()
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        w = _worker(monkeypatch, h, cid, running=True)
+        loop = await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        await w.svc.update(loop.id, active=False, stopped_reason=STOP_REASONS["stop_directive"])
         monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
 
-        slot = SimpleNamespace(_trust=True, running=True)
+        slot = w.slot
         events: list[dict] = []
         advance_threads: list[int] = []
 
@@ -752,10 +658,13 @@ class TestWatchdogStopTombstone:
                 )
                 slot.running = False
 
-        async def _remove_after_turn(_loop_id):
-            assert slot.running is False
+        real_remove = w.svc.remove
 
-        svc.remove.side_effect = _remove_after_turn
+        async def _remove_after_turn(loop_id: str, *, stop_reason: str = "") -> bool:
+            assert slot.running is False
+            return await real_remove(loop_id, stop_reason=stop_reason)
+
+        monkeypatch.setattr(w.svc, "remove", _remove_after_turn)
         _drive_watchdog_polls(monkeypatch, h, on_poll=_finish_worker)
         monkeypatch.setattr(h, "_emit_sse", events.append)
         monkeypatch.setattr(h, "_advance_exploration", _advance_exploration_off_loop)
@@ -772,9 +681,8 @@ class TestWatchdogStopTombstone:
             return original_list_cycle_files(campaign_id)
 
         monkeypatch.setattr(h, "_list_cycle_files", _list_cycle_files_off_loop)
-        state = SimpleNamespace(_slots={f"research-{cid}": slot})
 
-        await finished(h._watchdog_loop({"state": state}), "the watchdog loop")
+        await finished(h._watchdog_loop({"state": w.state}), "the watchdog loop")
 
         settled = get_campaign(cid)
         assert settled["status"] == CampaignStatus.STOPPED
@@ -792,8 +700,317 @@ class TestWatchdogStopTombstone:
         ]
         assert len(advance_threads) == 1
         assert len(scan_threads) == 2
-        svc.update.assert_not_awaited()
-        svc.remove.assert_awaited_once_with(loop.id)
+        assert w.view.updates == []
+        assert w.svc.removed == [(loop.id, "")]
+
+
+class TestWatchdogHostStops:
+    """What the watchdog does with a loop the gateway stopped by itself."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reason", ["app_disabled", "manual"])
+    async def test_a_disable_or_a_plain_pause_is_revived(self, _isolate: Path, monkeypatch, reason):
+        """A disable stops the app's loops with ``app_disabled``; after the re-enable
+        the watchdog revives them, as it revives a plain pause."""
+        from backend import handlers as h
+
+        cid = _running_campaign()
+        w = _worker(monkeypatch, h, cid)
+        loop = await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        await w.svc.update(loop.id, active=False, stopped_reason=reason)
+        monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
+        _drive_watchdog_polls(monkeypatch, h, polls=1)
+
+        await h._watchdog_loop({"state": w.state})
+
+        assert loop.active is True
+        assert _revivals(w.view) == [loop.id]
+        assert get_campaign(cid)["status"] == CampaignStatus.RUNNING
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reason", ["approval_stalled", "stop_sentinel", "model_refused"])
+    async def test_a_stop_the_gateway_does_not_let_an_app_revive_is_left(
+        self, _isolate: Path, monkeypatch, reason
+    ):
+        """No revival is asked for a stop outside ``manual`` and ``app_disabled``:
+        the stall verdict settles that run, and a Resume arms a new loop."""
+        from backend import handlers as h
+
+        cid = _running_campaign()
+        w = _worker(monkeypatch, h, cid)
+        loop = await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        await w.svc.update(loop.id, active=False, stopped_reason=reason)
+        monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
+        _drive_watchdog_polls(monkeypatch, h, polls=3)
+
+        await h._watchdog_loop({"state": w.state})
+
+        assert loop.active is False
+        assert w.view.updates == []
+        assert get_campaign(cid)["status"] == CampaignStatus.RUNNING
+
+    @pytest.mark.asyncio
+    async def test_a_refused_revival_is_asked_once(self, _isolate: Path, monkeypatch):
+        """A revival the gateway declines (a spent bound) is not asked every poll."""
+        from backend import handlers as h
+
+        cid = _running_campaign()
+        w = _worker(monkeypatch, h, cid)
+        loop = await w.svc.add(slot_key=w.key, message="run", idle_secs=60, max_cycles=3)
+        await w.svc.update(loop.id, active=False, stopped_reason="manual")
+        loop.spent = True
+        monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
+        _drive_watchdog_polls(monkeypatch, h, polls=3)
+
+        await h._watchdog_loop({"state": w.state})
+
+        assert loop.active is False
+        assert _revivals(w.view) == [loop.id]
+
+    @pytest.mark.asyncio
+    async def test_a_disabled_app_suspends_nothing_itself(self, _isolate: Path, monkeypatch):
+        """While disabled the watchdog only stands down: the gateway stops the app's
+        loops and ends its grants, so the app pauses, releases and grants nothing."""
+        from backend import handlers as h
+
+        cid = _running_campaign()
+        w = _worker(monkeypatch, h, cid)
+        loop = await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        monkeypatch.setattr(h, "is_app_enabled", lambda _name: False)
+        _drive_watchdog_polls(monkeypatch, h, polls=2)
+
+        await h._watchdog_loop({"state": w.state})
+
+        assert loop.active is True
+        assert w.view.updates == []
+        assert w.grants.holds_made == []
+        assert w.grants.released == []
+        assert get_campaign(cid)["status"] == CampaignStatus.RUNNING
+
+    @pytest.mark.asyncio
+    async def test_a_spent_runtime_budget_stops_the_campaign_for_a_resume(
+        self, _isolate: Path, monkeypatch
+    ):
+        """Every app loop is bounded by the owner's monitoring runtime ceiling. A loop
+        that spends it ends the run STOPPED, findings kept, with a Resume message."""
+        from backend import handlers as h
+
+        cid = _running_campaign()
+        findings = _isolate / "research" / cid / "findings"
+        findings.mkdir(parents=True, exist_ok=True)
+        findings.joinpath("cycle_001.json").write_text(
+            json.dumps({"summary": "partial", "verification": None})
+        )
+        w = _worker(monkeypatch, h, cid)
+        loop = await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        await w.svc.update(loop.id, active=False, stopped_reason="runtime_budget")
+        monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
+        _drive_watchdog_polls(monkeypatch, h)
+
+        await h._watchdog_loop({"state": w.state})
+
+        settled = get_campaign(cid)
+        assert settled["status"] == CampaignStatus.STOPPED
+        assert "runtime limit" in settled["error_message"]
+        assert "Resume to continue" in settled["error_message"]
+        assert w.svc.get_by_slot(w.key) is None
+        assert _revivals(w.view) == []
+
+    @pytest.mark.asyncio
+    async def test_a_spent_cycle_cap_completes_the_campaign(self, _isolate: Path, monkeypatch):
+        """AutoNudge's own cycle cap is the campaign's max cycles: the run is COMPLETE,
+        as the watchdog's own finding count settles it."""
+        from backend import handlers as h
+
+        cid = _running_campaign()
+        w = _worker(monkeypatch, h, cid)
+        loop = await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        await w.svc.update(loop.id, active=False, stopped_reason="cycle_cap")
+        monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
+        _drive_watchdog_polls(monkeypatch, h)
+
+        await h._watchdog_loop({"state": w.state})
+
+        assert get_campaign(cid)["status"] == CampaignStatus.COMPLETE
+        assert w.svc.get_by_slot(w.key) is None
+        assert _revivals(w.view) == []
+
+
+class TestWatchdogWorkerSlot:
+    """The worker slot the watchdog watches, under either key spelling."""
+
+    @pytest.mark.asyncio
+    async def test_a_legacy_campaign_keeps_its_research_key(self, _isolate: Path, monkeypatch):
+        """A campaign whose worker the built-in opened is watched under ``research-<cid>``."""
+        from backend import handlers as h
+
+        cid = _running_campaign()
+        findings = _isolate / "research" / cid / "findings"
+        findings.mkdir(parents=True, exist_ok=True)
+        findings.joinpath("cycle_001.json").write_text(
+            json.dumps({"summary": "final synthesis", "verification": None})
+        )
+        w = _worker(monkeypatch, h, cid, legacy=True)
+        assert w.key == f"research-{cid}"
+        loop = await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        await w.svc.update(loop.id, active=False, stopped_reason=STOP_REASONS["stop_directive"])
+        monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
+        _drive_watchdog_polls(monkeypatch, h)
+
+        await h._watchdog_loop({"state": w.state})
+
+        assert get_campaign(cid)["status"] == CampaignStatus.STOPPED
+        assert w.svc.get_by_slot(w.key) is None
+
+    @pytest.mark.asyncio
+    async def test_a_legacy_key_the_gateway_refuses_is_left_alone(
+        self, _isolate: Path, monkeypatch
+    ):
+        """On a gateway whose pin row names no legacy prefix, the built-in's slot is
+        not the app's to reach: the watchdog grants and touches nothing on it."""
+        from backend import handlers as h
+
+        cid = _running_campaign()
+        w = _worker(monkeypatch, h, cid, legacy=True)
+        w.slots.legacy_prefixes = ()
+        loop = await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
+        _drive_watchdog_polls(monkeypatch, h, polls=2)
+
+        await h._watchdog_loop({"state": w.state})
+
+        assert loop.active is True
+        assert w.grants.holds_made == []
+        assert get_campaign(cid)["status"] == CampaignStatus.RUNNING
+
+    @pytest.mark.asyncio
+    async def test_a_cold_slot_is_restored_and_granted(self, _isolate: Path, monkeypatch):
+        """After a gateway restart the worker slot is not live until it is read in;
+        the watchdog restores it, so its loop is visible and its grant is made."""
+        from backend import handlers as h
+
+        cid = _running_campaign()
+        w = _worker(monkeypatch, h, cid)
+        await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        w.state.drop(w.key)
+        assert w.state.get_slot(w.key) is None
+        monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
+        _drive_watchdog_polls(monkeypatch, h, polls=1)
+
+        await h._watchdog_loop({"state": w.state})
+
+        assert w.state.get_slot(w.key) is w.slot
+        assert [name for name, _ttl in w.grants.holds_made] == [f"campaign-{cid}"]
+        assert w.grants.holds(w.slot, f"campaign-{cid}")
+
+
+class TestWatchdogWorkerGrant:
+    """The worker's auto-approve grant: bounded at 24h, never granted back after a
+    person revoked it, granted again on a new slot object."""
+
+    @pytest.mark.asyncio
+    async def test_a_new_slot_object_is_granted_again(self, _isolate: Path, monkeypatch):
+        from backend import handlers as h
+
+        cid = _running_campaign()
+        w = _worker(monkeypatch, h, cid)
+        await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        name = f"campaign-{cid}"
+        rebuilt = FakeSlot(key=w.key)
+
+        def _rebuild(poll: int) -> None:
+            if poll == 2:
+                # A gateway restart rebuilds the slot as a new object.
+                w.state.add(rebuilt)
+
+        monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
+        _drive_watchdog_polls(monkeypatch, h, polls=2, on_poll=_rebuild)
+
+        await h._watchdog_loop({"state": w.state})
+
+        assert [n for n, _ttl in w.grants.holds_made] == [name, name]
+        assert w.grants.holds(rebuilt, name)
+        assert all(0 < ttl <= 86400 for _n, ttl in w.grants.holds_made)
+        assert get_campaign(cid)["status"] == CampaignStatus.RUNNING
+
+    @pytest.mark.asyncio
+    async def test_a_persons_revoke_parks_the_campaign_and_is_never_granted_back(
+        self, _isolate: Path, monkeypatch
+    ):
+        from backend import handlers as h
+
+        cid = _running_campaign()
+        w = _worker(monkeypatch, h, cid)
+        loop = await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        name = f"campaign-{cid}"
+        assert agent_mode.grant_worker_trust(w.key, w.slot, ttl_secs=3600)
+        w.grants.revoke(name)
+        monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
+        _drive_watchdog_polls(monkeypatch, h, polls=1)
+
+        await h._watchdog_loop({"state": w.state})
+
+        assert get_campaign(cid)["status"] == CampaignStatus.NEEDS_INPUT
+        question = json.loads(h._questions_path(cid).read_text(encoding="utf-8"))["question"]
+        assert "turned off" in question
+        assert loop.active is False and loop.stopped_reason == "manual"
+        assert [n for n, _ttl in w.grants.holds_made] == [name]
+
+    @pytest.mark.asyncio
+    async def test_a_revoke_whose_park_failed_parks_again_rather_than_regranting(
+        self, _isolate: Path, monkeypatch
+    ):
+        """The revoke record stays until a start or Resume, so a park that did not
+        land is retried on the next poll and the grant is never made again."""
+        from backend import handlers as h
+
+        cid = _running_campaign()
+        w = _worker(monkeypatch, h, cid)
+        await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        name = f"campaign-{cid}"
+        assert agent_mode.grant_worker_trust(w.key, w.slot, ttl_secs=3600)
+        w.grants.revoke(name)
+        parks: list[bool] = []
+
+        async def _park_refused(_cid, _started, *, revoked=False):
+            parks.append(revoked)
+
+        monkeypatch.setattr(h, "_expire_trust", _park_refused)
+        monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
+        _drive_watchdog_polls(monkeypatch, h, polls=3)
+
+        await h._watchdog_loop({"state": w.state})
+
+        assert parks == [True, True, True]
+        assert [n for n, _ttl in w.grants.holds_made] == [name]
+        assert not w.grants.holds(w.slot, name)
+
+    @pytest.mark.asyncio
+    async def test_the_24h_cap_ends_the_grant_and_parks_for_reauthorization(
+        self, _isolate: Path, monkeypatch
+    ):
+        from backend import handlers as h
+
+        cid = _running_campaign()
+        clock = ManualClock()
+        clock.install(monkeypatch, h.watchdog)
+        _backdate(h, cid, clock.time() - h._TRUST_TTL_SECS - 1)
+        w = _worker(monkeypatch, h, cid)
+        await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        name = f"campaign-{cid}"
+        assert w.grants.hold(w.slot, name, ttl_secs=60)
+        monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
+        _drive_watchdog_polls(monkeypatch, h, polls=1)
+
+        await h._watchdog_loop({"state": w.state})
+
+        assert get_campaign(cid)["status"] == CampaignStatus.NEEDS_INPUT
+        question = json.loads(h._questions_path(cid).read_text(encoding="utf-8"))["question"]
+        assert "expired after 24h" in question
+        assert not w.grants.holds(w.slot, name)
+        assert name in w.grants.released
+        # A cap is not a person's revoke: nothing records the slot as revoked.
+        assert w.grants.holds_made == [(name, 60)]
 
 
 class TestWatchdogFindingVerdicts:
@@ -817,14 +1034,7 @@ class TestWatchdogFindingVerdicts:
     ):
         from backend import handlers as h
 
-        cid = create_campaign(
-            {
-                "question": "Research a sufficiently detailed question here",
-                "sources": ["web"],
-                "max_cycles": max_cycles,
-            }
-        )["id"]
-        update_campaign_status(cid, CampaignStatus.RUNNING)
+        cid = _running_campaign(max_cycles=max_cycles)
         findings = _isolate / "research" / cid / "findings"
         findings.mkdir(parents=True, exist_ok=True)
         for n in range(1, baseline + 1):
@@ -832,19 +1042,8 @@ class TestWatchdogFindingVerdicts:
                 json.dumps({"summary": "partial", "new_findings_count": 0})
             )
 
-        loop = SimpleNamespace(
-            id="loop-1", slot_key=f"research-{cid}", active=True, stopped_reason=""
-        )
-
-        async def _update(_loop_id, **fields):
-            for key, value in fields.items():
-                setattr(loop, key, value)
-
-        svc = MagicMock()
-        svc.get_by_slot.return_value = loop
-        svc.update = AsyncMock(side_effect=_update)
-        svc.remove = AsyncMock()
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        w = _worker(monkeypatch, h, cid)
+        loop = await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
         monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
         monkeypatch.setattr(h, "_advance_exploration", lambda _cid: None)
         events: list[dict] = []
@@ -858,14 +1057,13 @@ class TestWatchdogFindingVerdicts:
                 )
 
         _drive_watchdog_polls(monkeypatch, h, on_poll=_publish_final)
-        slot = SimpleNamespace(_trust=True, running=False)
         # flake-ok: bounded by the patched pacing sleep, which cancels the loop after poll 2
-        await h._watchdog_loop({"state": SimpleNamespace(_slots={f"research-{cid}": slot})})
+        await h._watchdog_loop({"state": w.state})
 
         assert get_campaign(cid)["status"] == expected
         assert loop.active is False, "terminal finding left the worker loop active"
-        assert loop.stopped_reason == f"campaign_{expected}"
-        svc.remove.assert_awaited_once_with(loop.id)
+        assert loop.stopped_reason == f"{_MARKER}campaign_{expected}"
+        assert w.svc.removed == [(loop.id, "")]
         assert [e["type"] for e in events][-1] == expected
 
     @pytest.mark.asyncio
@@ -873,42 +1071,28 @@ class TestWatchdogFindingVerdicts:
         """Loop removal waits until the turn that wrote the finding exits."""
         from backend import handlers as h
 
-        cid = create_campaign(
-            {
-                "question": "Research a sufficiently detailed question here",
-                "sources": ["web"],
-            }
-        )["id"]
-        update_campaign_status(cid, CampaignStatus.RUNNING)
+        cid = _running_campaign()
         findings = _isolate / "research" / cid / "findings"
         findings.mkdir(parents=True, exist_ok=True)
         findings.joinpath("cycle_001.json").write_text(
             json.dumps({"summary": "partial", "new_findings_count": 1})
         )
 
-        loop = SimpleNamespace(
-            id="loop-1", slot_key=f"research-{cid}", active=True, stopped_reason=""
-        )
-
-        async def _update(_loop_id, **fields):
-            for key, value in fields.items():
-                setattr(loop, key, value)
-
-        slot = SimpleNamespace(_trust=True, running=True)
+        w = _worker(monkeypatch, h, cid, running=True)
+        loop = await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        slot = w.slot
         removal_running_states: list[bool] = []
+        real_remove = w.svc.remove
 
-        async def _remove(_loop_id):
+        async def _remove(loop_id: str, *, stop_reason: str = "") -> bool:
             removal_running_states.append(slot.running)
+            return await real_remove(loop_id, stop_reason=stop_reason)
 
-        svc = MagicMock()
-        svc.get_by_slot.return_value = loop
-        svc.update = AsyncMock(side_effect=_update)
-        svc.remove = AsyncMock(side_effect=_remove)
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        monkeypatch.setattr(w.svc, "remove", _remove)
         monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
         monkeypatch.setattr(h, "_advance_exploration", lambda _cid: None)
         monkeypatch.setattr(h, "_emit_sse", lambda _event: None)
-        state_before_idle: list[tuple[str, bool]] = []
+        state_before_idle: list[tuple[str, bool, str]] = []
 
         def _advance_turn(poll: int) -> None:
             if poll == 2:
@@ -922,98 +1106,81 @@ class TestWatchdogFindingVerdicts:
                     )
                 )
             elif poll == 3:
-                state_before_idle.append((get_campaign(cid)["status"], loop.active))
+                state_before_idle.append(
+                    (get_campaign(cid)["status"], loop.active, loop.stopped_reason)
+                )
                 slot.running = False
 
         _drive_watchdog_polls(monkeypatch, h, polls=3, on_poll=_advance_turn)
-        await h._watchdog_loop({"state": SimpleNamespace(_slots={f"research-{cid}": slot})})
+        await h._watchdog_loop({"state": w.state})
 
-        assert state_before_idle == [(CampaignStatus.RUNNING, False)]
+        assert state_before_idle == [
+            (CampaignStatus.RUNNING, False, f"{_MARKER}campaign_complete")
+        ]
         assert get_campaign(cid)["status"] == CampaignStatus.COMPLETE
         assert removal_running_states == [False]
-        svc.remove.assert_awaited_once_with(loop.id)
+        assert len(w.svc.removed) == 1 and w.svc.removed[0][0] == loop.id
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("reason_name", "finding_status"),
+        "stopped_reason",
         [
-            ("AUTONUDGE_STOP_REASON", None),
-            ("CONSECUTIVE_FAILURE_REASON", None),
-            ("SESSION_START_FAILURE_REASON", None),
-            (None, CampaignStatus.COMPLETE),
-            (None, CampaignStatus.STAGNANT),
+            STOP_REASONS["stop_directive"],
+            STOP_REASONS["consecutive_failures"],
+            STOP_REASONS["session_start_failures"],
+            f"{_MARKER}campaign_complete",
+            f"{_MARKER}campaign_stagnant",
+            "campaign_complete",
         ],
-        ids=["source-stop", "failed-cycles", "failed-starts", "complete", "stagnant"],
+        ids=[
+            "source-stop",
+            "failed-cycles",
+            "failed-starts",
+            "complete",
+            "stagnant",
+            "legacy-complete-marker",
+        ],
     )
-    async def test_an_inactive_terminal_turn_revokes_trust_at_expiry(
-        self, monkeypatch, reason_name, finding_status
+    async def test_an_inactive_terminal_turn_ends_the_grant_at_expiry(
+        self, monkeypatch, stopped_reason
     ):
-        """Every terminal tombstone revokes an active turn's expired grant."""
-        from kiro_crew import autonudge
+        """Every terminal tombstone ends an active turn's expired grant."""
         from backend import handlers as h
 
         clock = ManualClock()
         clock.install(monkeypatch, h.watchdog)
-        cid = create_campaign(
-            {
-                "question": "Research a sufficiently detailed question here",
-                "sources": ["web"],
-            }
-        )["id"]
-        update_campaign_status(cid, CampaignStatus.RUNNING)
-        db = h._get_db()
-        db.execute(
-            "UPDATE campaigns SET started_at=? WHERE id=?",
-            (clock.time() - h._TRUST_TTL_SECS - 1, cid),
-        )
-        db.commit()
-        db.close()
+        cid = _running_campaign()
+        _backdate(h, cid, clock.time() - h._TRUST_TTL_SECS - 1)
 
-        stopped_reason = (
-            getattr(autonudge, reason_name)
-            if reason_name is not None
-            else f"campaign_{finding_status.value}"
-        )
-        loop = SimpleNamespace(
-            id="loop-1",
-            slot_key=f"research-{cid}",
-            active=False,
-            stopped_reason=stopped_reason,
-        )
-        svc = MagicMock()
-        svc.get_by_slot.return_value = loop
-        svc.update = AsyncMock()
-        svc.remove = AsyncMock()
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        w = _worker(monkeypatch, h, cid, running=True)
+        loop = await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        await w.svc.update(loop.id, active=False, stopped_reason=stopped_reason)
+        name = f"campaign-{cid}"
+        assert w.grants.hold(w.slot, name, ttl_secs=60)
         monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
-
-        slot_key = f"research-{cid}"
-        slot = SimpleNamespace(key=slot_key, _trust=True, running=True)
-        sessions = MagicMock()
-        state = SimpleNamespace(_slots={slot_key: slot}, sessions=sessions)
         _drive_watchdog_polls(monkeypatch, h, polls=1)
 
-        await h._watchdog_loop({"state": state})
+        await h._watchdog_loop({"state": w.state})
 
         assert get_campaign(cid)["status"] == CampaignStatus.RUNNING
-        assert slot._trust is False
-        sessions.set_approval_policy.assert_called_once_with(f"dashboard:{slot_key}", "")
-        svc.remove.assert_not_awaited()
+        assert not w.grants.holds(w.slot, name)
+        assert w.slot._trust_scope == ""
+        assert w.svc.removed == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "marker",
+        [f"{_MARKER}campaign_complete", "campaign_complete"],
+        ids=["app-marker", "legacy-bare-marker"],
+    )
     async def test_an_inactive_finding_verdict_survives_watchdog_restart(
-        self, _isolate: Path, monkeypatch
+        self, _isolate: Path, monkeypatch, marker
     ):
-        """The persisted stop reason restores a verdict after process loss."""
+        """The persisted marker restores a verdict after process loss, under the
+        gateway's ``app:<app>:`` spelling and the built-in's bare one."""
         from backend import handlers as h
 
-        cid = create_campaign(
-            {
-                "question": "Research a sufficiently detailed question here",
-                "sources": ["web"],
-            }
-        )["id"]
-        update_campaign_status(cid, CampaignStatus.RUNNING)
+        cid = _running_campaign()
         findings = _isolate / "research" / cid / "findings"
         findings.mkdir(parents=True, exist_ok=True)
         findings.joinpath("cycle_001.json").write_text(
@@ -1026,61 +1193,67 @@ class TestWatchdogFindingVerdicts:
             )
         )
 
-        loop = SimpleNamespace(
-            id="loop-1",
-            slot_key=f"research-{cid}",
-            active=False,
-            stopped_reason="campaign_complete",
-        )
-        svc = MagicMock()
-        svc.get_by_slot.return_value = loop
-        svc.update = AsyncMock()
-        svc.remove = AsyncMock()
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        w = _worker(monkeypatch, h, cid)
+        loop = await w.svc.add(slot_key=w.key, message="run", idle_secs=60)
+        await w.svc.update(loop.id, active=False, stopped_reason=marker)
         monkeypatch.setattr(h, "is_app_enabled", lambda _name: True)
         monkeypatch.setattr(h, "_advance_exploration", lambda _cid: None)
         monkeypatch.setattr(h, "_emit_sse", lambda _event: None)
 
         _drive_watchdog_polls(monkeypatch, h)
-        slot = SimpleNamespace(_trust=True, running=False)
-        await h._watchdog_loop({"state": SimpleNamespace(_slots={f"research-{cid}": slot})})
+        await h._watchdog_loop({"state": w.state})
 
         assert get_campaign(cid)["status"] == CampaignStatus.COMPLETE
-        svc.update.assert_not_awaited()
-        svc.remove.assert_awaited_once_with(loop.id)
+        assert w.view.updates == []
+        assert w.svc.removed == [(loop.id, "")]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "status",
-        [CampaignStatus.COMPLETE, CampaignStatus.STAGNANT],
-        ids=["complete", "stagnant"],
+        "stopped_reason",
+        [
+            f"{_MARKER}campaign_complete",
+            f"{_MARKER}campaign_stagnant",
+            "campaign_complete",
+            "campaign_stagnant",
+            "runtime_budget",
+            "cycle_cap",
+        ],
+        ids=[
+            "complete",
+            "stagnant",
+            "legacy-complete",
+            "legacy-stagnant",
+            "runtime-budget",
+            "cycle-cap",
+        ],
     )
-    async def test_launch_preparation_removes_a_retained_finding_verdict(
-        self, tmp_path, monkeypatch, status
-    ):
-        """A resumed run cannot inherit a terminal finding verdict."""
+    async def test_launch_preparation_removes_a_retained_verdict(self, monkeypatch, stopped_reason):
+        """A resumed run cannot inherit a terminal verdict or a spent bound."""
         from backend import handlers as h
-        from kiro_crew.autonudge import AutoNudgeService
 
-        cid = "a1b2c3d4"
-        slot_key = f"research-{cid}"
-        svc = AutoNudgeService(base_dir=tmp_path / "autonudge")
-        await svc.start()
-        try:
-            retained = await svc.add(slot_key=slot_key, message="old run", idle_secs=60)
-            await svc.update(
-                retained.id,
-                active=False,
-                stopped_reason=f"campaign_{status.value}",
-            )
-            monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
-            monkeypatch.setattr(h, "_clear_worker_done_marker", lambda _cid: None)
+        w = _worker(monkeypatch, h, "a1b2c3d4", record=False)
+        retained = await w.svc.add(slot_key=w.key, message="old run", idle_secs=60)
+        await w.svc.update(retained.id, active=False, stopped_reason=stopped_reason)
+        monkeypatch.setattr(h, "_clear_worker_done_marker", lambda _cid: None)
 
-            await h._prepare_loop_launch(cid)
+        await h._prepare_loop_launch("a1b2c3d4")
 
-            assert svc.get_by_slot(slot_key) is None
-        finally:
-            svc.stop()
+        assert w.svc.get_by_slot(w.key) is None
+
+    @pytest.mark.asyncio
+    async def test_launch_preparation_leaves_a_paused_loop_for_the_new_arm(self, monkeypatch):
+        """A plain pause is not stop evidence: the launch's arm replaces that loop."""
+        from backend import handlers as h
+
+        w = _worker(monkeypatch, h, "a1b2c3d4", record=False)
+        paused = await w.svc.add(slot_key=w.key, message="old run", idle_secs=60)
+        await w.svc.update(paused.id, active=False, stopped_reason="manual")
+        monkeypatch.setattr(h, "_clear_worker_done_marker", lambda _cid: None)
+
+        await h._prepare_loop_launch("a1b2c3d4")
+
+        assert w.svc.get_by_slot(w.key) is paused
+        assert w.svc.removed == []
 
 
 class TestWatchdogFindingHelpers:

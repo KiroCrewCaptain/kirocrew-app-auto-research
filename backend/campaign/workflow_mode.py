@@ -125,7 +125,7 @@ async def _launch_workflow(request: web.Request, cid: str) -> None:
     args = build_workflow_args(dict(row))
     try:
         res = await workflows.run(
-            RESEARCH_WORKFLOW_ID, args=args, name=agent_mode.research_slot_key(cid)
+            RESEARCH_WORKFLOW_ID, args=args, name=agent_mode.workflow_run_name(cid)
         )
     except Exception:
         logger.exception("auto_research: workflow start failed for %s", cid)

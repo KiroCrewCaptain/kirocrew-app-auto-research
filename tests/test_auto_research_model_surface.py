@@ -2,26 +2,18 @@
 
 The fork flow pre-selects the parent's model and may send a different one; the
 campaign list/detail payloads carry the worker slot's withhold verdict and
-served model so the page can say when a picked model fell back.
+served model so the page can say when a picked model fell back. The slot is the
+one ``ctx.chat_slots.get`` answers for the worker key recorded on the campaign
+row, and only when it is this app's.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-
-
-class _FakeState:
-    """Just enough dashboard state for the handlers' worker-slot lookup."""
-
-    def __init__(self, slots: dict[str, object] | None = None) -> None:
-        self._slots = slots or {}
-
-    def get_slot(self, name: str):
-        return self._slots.get(name)
+from host_seam_fakes import FakeSlot, FakeState
 
 
 @pytest.fixture
@@ -130,18 +122,27 @@ class TestWorkerModelState:
             assert r.status == 200
             return await r.json()
 
-    def _campaign(self, model: str) -> str:
+    def _campaign(self, model: str, *, key: str | None = "new") -> str:
+        """A campaign whose worker key is recorded (``new``/``legacy``) or not (``None``)."""
         from backend import handlers as h
+        from backend.campaign import storage
 
-        return h.create_campaign(
+        cid = h.create_campaign(
             {"question": "A research question long enough to pass", "model": model}
         )["id"]
+        if key is not None:
+            storage.record_worker_slot_key(
+                cid, h.research_slot_key(cid, legacy=key == "legacy")
+            )
+        return cid
 
     @pytest.mark.asyncio
     async def test_withheld_pick_carries_the_verdict_and_served_model(self, make_app):
         cid = self._campaign("test-model-x")
-        slot = SimpleNamespace(model_withheld=True, served_model="test-model-default")
-        app = make_app(_FakeState({f"research-{cid}": slot}))
+        slot = FakeSlot(
+            key=f"auto-research-{cid}", model_withheld=True, served_model="test-model-default"
+        )
+        app = make_app(FakeState(slot))
         detail = await self._read(app, f"/api/apps/auto-research/campaigns/{cid}")
         assert detail["model"] == "test-model-x"
         assert detail["model_withheld"] is True
@@ -152,17 +153,62 @@ class TestWorkerModelState:
         assert row["served_model"] == "test-model-default"
 
     @pytest.mark.asyncio
+    async def test_a_legacy_worker_reports_its_verdict_too(self, make_app):
+        """A campaign the built-in ran keeps its ``research-<cid>`` worker."""
+        cid = self._campaign("test-model-x", key="legacy")
+        slot = FakeSlot(key=f"research-{cid}", model_withheld=True, served_model="m-default")
+        app = make_app(FakeState(slot))
+        detail = await self._read(app, f"/api/apps/auto-research/campaigns/{cid}")
+        assert detail["model_withheld"] is True
+        assert detail["served_model"] == "m-default"
+
+    @pytest.mark.asyncio
     async def test_served_pick_reports_not_withheld(self, make_app):
         cid = self._campaign("test-model-x")
-        slot = SimpleNamespace(model_withheld=False, served_model="test-model-x")
-        app = make_app(_FakeState({f"research-{cid}": slot}))
+        slot = FakeSlot(key=f"auto-research-{cid}", model_withheld=False, served_model="test-model-x")
+        app = make_app(FakeState(slot))
         detail = await self._read(app, f"/api/apps/auto-research/campaigns/{cid}")
         assert detail["model_withheld"] is False
 
     @pytest.mark.asyncio
     async def test_no_worker_slot_reports_unknown(self, make_app):
         cid = self._campaign("test-model-x")
-        for app in (make_app(), make_app(_FakeState())):
+        for app in (make_app(), make_app(FakeState())):
             detail = await self._read(app, f"/api/apps/auto-research/campaigns/{cid}")
             assert detail["model_withheld"] is None
             assert detail["served_model"] == ""
+
+    @pytest.mark.asyncio
+    async def test_a_campaign_never_launched_reports_unknown(self, make_app):
+        """No worker key on the row: no slot is looked up, even one under the key."""
+        cid = self._campaign("test-model-x", key=None)
+        slot = FakeSlot(key=f"auto-research-{cid}", model_withheld=True, served_model="x")
+        detail = await self._read(
+            make_app(FakeState(slot)), f"/api/apps/auto-research/campaigns/{cid}"
+        )
+        assert detail["model_withheld"] is None
+        assert detail["served_model"] == ""
+
+    @pytest.mark.asyncio
+    async def test_a_slot_that_is_not_the_apps_is_never_read(self, make_app):
+        """A person's chat (or another app's) under the key is not this app's worker."""
+        cid = self._campaign("test-model-x")
+        slot = FakeSlot(
+            key=f"auto-research-{cid}", _app="", model_withheld=True, served_model="theirs"
+        )
+        detail = await self._read(
+            make_app(FakeState(slot)), f"/api/apps/auto-research/campaigns/{cid}"
+        )
+        assert detail["model_withheld"] is None
+        assert detail["served_model"] == ""
+
+    @pytest.mark.asyncio
+    async def test_without_the_chat_slot_seam_the_verdict_is_unknown(
+        self, make_app, bound_ctx
+    ):
+        cid = self._campaign("test-model-x")
+        slot = FakeSlot(key=f"auto-research-{cid}", model_withheld=True, served_model="x")
+        app = make_app(FakeState(slot))
+        bound_ctx.chat_slots = None
+        detail = await self._read(app, f"/api/apps/auto-research/campaigns/{cid}")
+        assert detail["model_withheld"] is None

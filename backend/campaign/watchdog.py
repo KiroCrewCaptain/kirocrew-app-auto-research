@@ -1,11 +1,12 @@
 """The Research Lab watchdog: the per-cycle policy over every RUNNING campaign.
 
-Each poll gates on the app's live enabled flag (suspending research loops and
-their slot trust while disabled), hands workflow-mode campaigns to their
-adapter, and for agent-mode campaigns: expires the 24h auto-approve trust,
-parks a campaign whose trust a person revoked (never granting it back),
-re-arms trust on a new worker slot and the loop, pauses an attended campaign on a pending question,
-records new cycles, and settles a run as COMPLETE, STAGNANT, STOPPED or FAILED.
+Each poll gates on the app's live enabled flag (standing down while disabled: the
+gateway itself stops the app's loops and ends its grants on a disable), hands
+workflow-mode campaigns to their adapter, and for agent-mode campaigns: expires
+the 24h auto-approve grant, parks a campaign whose grant a person revoked (never
+granting it back), grants a new worker slot and revives a loop the app paused or
+a disable stopped, pauses an attended campaign on a pending question, records new
+cycles, and settles a run as COMPLETE, STAGNANT, STOPPED or FAILED.
 Settlement is fenced to the run generation it observed and persists before the
 worker's loop is removed, so a stale poll cannot settle a newer run and a
 shutdown cannot leave a terminal campaign with a re-armable loop. The task that
@@ -34,8 +35,8 @@ from . import (
     workflow_mode,
 )
 from .storage import CampaignStatus
-from ..session_keys import is_research_slot_key
-from .._host import is_app_enabled, revoke_slot_trust
+from .. import _host
+from .._host import is_app_enabled
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -47,10 +48,25 @@ _FIRST_CYCLE_GRACE_SECS = 600
 # Worker auto-approve is capped at 24h; past this the watchdog pauses the
 # campaign to NEEDS_INPUT and it must be resumed (re-authorized) to continue.
 _TRUST_TTL_SECS = 24 * 3600
-_FINDING_VERDICT_BY_STOP_REASON = {
-    f"campaign_{CampaignStatus.COMPLETE.value}": CampaignStatus.COMPLETE,
-    f"campaign_{CampaignStatus.STAGNANT.value}": CampaignStatus.STAGNANT,
-}
+#: The verdicts a paused loop's marker settles the campaign with directly.
+_MARKER_VERDICTS = frozenset({CampaignStatus.COMPLETE, CampaignStatus.STAGNANT})
+
+
+def _finding_verdict(stopped_reason: str) -> CampaignStatus | None:
+    """The verdict a settling run paused its loop with (either marker spelling), or ``None``."""
+    verdict = agent_mode.marker_status(stopped_reason)
+    return verdict if verdict in _MARKER_VERDICTS else None
+
+
+def _terminal_stop(stopped_reason: str) -> bool:
+    """Whether a stopped loop ends the run: the worker's own stop, a stand-down,
+    a spent bound, or a settlement's verdict marker."""
+    return (
+        stopped_reason == agent_mode.stop_directive_reason()
+        or stopped_reason in agent_mode.failure_standdown_reasons()
+        or stopped_reason in (agent_mode.RUNTIME_BUDGET_REASON, agent_mode.CYCLE_CAP_REASON)
+        or _finding_verdict(stopped_reason) is not None
+    )
 
 
 def _awake_idle_secs(cid: str, last_ts: dict[str, float], last_alive: dict[str, float]) -> float:
@@ -183,32 +199,6 @@ def _should_pause_for_question(cid: str, auto_approve: bool) -> bool:
     return True
 
 
-async def _suspend_research_loops_while_disabled(state: Any) -> None:
-    """Deactivate every research autonudge loop and clear its slot trust.
-
-    Called from the watchdog when the app is disabled. The 24h trust expiry lives
-    in the per-campaign body that a disabled cycle skips, and autonudge loops fire
-    regardless of the enabled flag — so without this a disabled app keeps a running
-    campaign's tools auto-approved indefinitely past the cap. Idempotent: once the
-    loops are inactive and trust is cleared, later disabled cycles are no-ops.
-    Re-enabling restores trust and re-arms the loop in the per-campaign body.
-    """
-    svc = agent_mode._autonudge_instance()
-    if svc is None:
-        return
-    for loop in svc.list_all():
-        if not is_research_slot_key(loop.slot_key):
-            continue
-        if loop.active:
-            try:
-                await svc.update(loop.id, active=False)
-            except Exception:  # noqa: BLE001 — disable cleanup must not raise
-                logger.warning("auto_research: could not deactivate loop %s on disable", loop.id)
-        slot = state._slots.get(loop.slot_key) if state is not None else None
-        if slot is not None and getattr(slot, "_trust", False):
-            agent_mode.release_worker_trust(state, loop.slot_key, slot)
-
-
 def _stalled_campaign_verdict(
     campaign_id: str,
     cycle_files: list[Path],
@@ -226,6 +216,10 @@ def _stalled_campaign_verdict(
     - AutoNudge failure stand-down (``consecutive_failures`` or
       ``session_start_failures``) → FAILED, "Resume to try again"; a stale
       ``worker_done.json`` must not turn repeated failure into a finish.
+    - The loop reached its cycle cap (the campaign's max cycles) → COMPLETE, as
+      the watchdog's own count does.
+    - The loop spent the owner's ``monitoring.max_runtime_secs`` ceiling →
+      STOPPED, "Resume to continue": a bound, not a failure.
     - ``autonudge_stop`` tombstone (preferred over the LLM-written
       ``worker_done.json``) plus a READABLE latest finding → STOPPED, like a
       user Stop. With only unreadable findings it is FAILED, since STOPPED
@@ -238,15 +232,23 @@ def _stalled_campaign_verdict(
         verified = latest.get("verification")
         if isinstance(verified, dict) and verified.get("passed") is True:
             return CampaignStatus.COMPLETE, None
-    if stopped_reason in agent_mode.FAILURE_STANDDOWN_REASONS:
+    if stopped_reason in agent_mode.failure_standdown_reasons():
         # The worker kept failing, which is not a finish even when a
         # ``worker_done.json`` marker exists from an earlier turn.
         return (
             CampaignStatus.FAILED,
             "The research worker kept failing and stood down. Resume to try again.",
         )
+    if stopped_reason == agent_mode.CYCLE_CAP_REASON:
+        return CampaignStatus.COMPLETE, None
+    if stopped_reason == agent_mode.RUNTIME_BUDGET_REASON:
+        return (
+            CampaignStatus.STOPPED,
+            "The research worker reached the runtime limit Kiro Crew sets for loops; "
+            "findings are preserved. Resume to continue.",
+        )
     if cycle_files:
-        deliberate_stop = stopped_reason == agent_mode.AUTONUDGE_STOP_REASON
+        deliberate_stop = stopped_reason == agent_mode.stop_directive_reason()
         if latest and (deliberate_stop or agent_mode._read_worker_done(campaign_id) is not None):
             return (
                 CampaignStatus.STOPPED,
@@ -258,6 +260,14 @@ def _stalled_campaign_verdict(
     )
 
 
+def _still_listed(view: Any, loop_id: str) -> bool:
+    """Whether the app's AutoNudge view still lists loop *loop_id*."""
+    try:
+        return any(str(getattr(loop, "id", "")) == loop_id for loop in view.list_all())
+    except Exception:  # noqa: BLE001 - a view that cannot answer keeps the retry
+        return True
+
+
 async def _settle_campaign_from_watchdog(
     campaign_id: str,
     cycle_files: list[Path],
@@ -267,6 +277,7 @@ async def _settle_campaign_from_watchdog(
     observed_started_at: float | None,
     stopped_reason: str = "",
     verdict: CampaignStatus | None = None,
+    slot_key: str | None = None,
 ) -> None:
     """Classify one terminal signal and cancellation-safely remove its loop.
 
@@ -274,6 +285,8 @@ async def _settle_campaign_from_watchdog(
     (verified pass, cycle cap, stagnation). It skips the idle-expiry
     classification but keeps the same loop teardown, so no terminal path
     leaves the worker loop scheduling turns for a campaign nobody watches.
+    ``slot_key`` is the worker key the caller read off the campaign row; without
+    it the row is read here.
     """
 
     # Bind cleanup to the loop that produced this terminal observation. Status
@@ -281,7 +294,11 @@ async def _settle_campaign_from_watchdog(
     # slot-bound loop before settlement continues. Re-resolving by slot after
     # that await would delete the replacement and leave RUNNING with no worker.
     svc = agent_mode._autonudge_instance()
-    terminating_loop = svc.get_by_slot(agent_mode.research_slot_key(campaign_id)) if svc else None
+    if slot_key is None:
+        slot_key = await agent_mode.recorded_worker_key(campaign_id)
+    terminating_loop = agent_mode.find_worker_loop(
+        svc, agent_mode.worker_keys(campaign_id, slot_key)
+    )
     terminating_loop_id = terminating_loop.id if terminating_loop is not None else None
 
     async def _settle() -> None:
@@ -291,7 +308,14 @@ async def _settle_campaign_from_watchdog(
                     for attempt in range(1, _TERMINAL_LOOP_REMOVAL_ATTEMPTS + 1):
                         try:
                             await svc.remove(terminating_loop_id)
-                        except OSError:
+                        except OSError as exc:
+                            if isinstance(exc, PermissionError) and not _still_listed(
+                                svc, terminating_loop_id
+                            ):
+                                # The gateway refused the id: the loop is gone (a
+                                # Resume's arm replaced it) or no longer the app's,
+                                # so this run has nothing left to remove.
+                                break
                             if attempt == _TERMINAL_LOOP_REMOVAL_ATTEMPTS:
                                 raise
                             logger.warning(
@@ -337,10 +361,8 @@ async def _settle_campaign_from_watchdog(
             # If the later removal write fails, restart may retain this exact
             # loop, but it cannot schedule another worker turn.
             if svc is not None and terminating_loop is not None and terminating_loop.active:
-                await svc.update(
-                    terminating_loop.id,
-                    active=False,
-                    stopped_reason=f"campaign_{status.value}",
+                await agent_mode.pause_loop(
+                    svc, terminating_loop.id, marker=agent_mode.campaign_marker(status)
                 )
             try:
                 await asyncio.to_thread(
@@ -389,6 +411,39 @@ async def _settle_campaign_from_watchdog(
     await lifecycle._settle_before_cancellation(settlement, on_settled=_report_terminal_settlement)
 
 
+async def _live_worker_slot(state: Any, slot_key: str) -> Any | None:
+    """The campaign's worker slot when it is live (restored from its transcript if not).
+
+    The AutoNudge view lists only loops on live slots the app owns, and a gateway
+    restart leaves the slot cold until something reads it in, so the watchdog
+    brings it back. ``None`` when there is no slot under the key, or it is not the
+    app's, or the gateway refuses the key.
+    """
+    slots = _host.chat_slots()
+    if slots is None or state is None:
+        return None
+    try:
+        slot = slots.get(state, slot_key)
+        if slot is None:
+            slot = await slots.restore(state, slot_key, adopt_closed=True)
+    except Exception:  # noqa: BLE001 - a slot the app cannot reach is no slot
+        logger.debug("auto_research: worker slot %s is not reachable", slot_key, exc_info=True)
+        return None
+    return slot
+
+
+def _worker_running(state: Any, slot_key: str) -> bool:
+    """Whether the worker slot is running a turn (``ctx.chat_slots.status``)."""
+    status = getattr(_host.chat_slots(), "status", None)
+    if not callable(status):
+        return False
+    try:
+        answer = status(state, slot_key)
+    except Exception:  # noqa: BLE001 - an unreadable status reads as idle
+        return False
+    return bool(isinstance(answer, dict) and answer.get("running"))
+
+
 async def _watchdog_loop(app: web.Application | None = None) -> None:
     event_loop = asyncio.get_running_loop()  # for _sse_from_thread in on_commit hooks
     state = app.get("state") if app is not None else None
@@ -397,6 +452,9 @@ async def _watchdog_loop(app: web.Application | None = None) -> None:
     # platform_compat.awake_now() twin of last_ts, read only by the unresponsive deadline
     # (see _awake_idle_secs).
     last_alive: dict[str, float] = {}
+    # Loops the gateway declined to revive: asked once, then left to the stall
+    # verdict (a Resume arms a new loop), so a refusal is not re-asked every poll.
+    unrevivable: set[str] = set()
     while True:
         try:
             await asyncio.sleep(POLL_INTERVAL)
@@ -404,25 +462,20 @@ async def _watchdog_loop(app: web.Application | None = None) -> None:
             # work. on_startup/on_shutdown already start and stop this loop with
             # the app; the per-cycle check also covers a disable whose shutdown
             # hook did not run, and a gateway that cannot say (read as
-            # disabled). is_app_enabled reads installed.json synchronously, so
+            # disabled). A disable stops the app's loops (``app_disabled``) and
+            # ends its grants at the gateway, so nothing is suspended here; the
+            # per-campaign body revives the loops and grants again after a
+            # re-enable. is_app_enabled reads installed.json synchronously, so
             # run it off the event loop.
             if not await asyncio.to_thread(is_app_enabled, agent_mode.AUTO_RESEARCH_APP):
-                # Disabling the app must NOT leave a running campaign auto-approved.
-                # The per-campaign 24h trust expiry lives in the body below, which a
-                # disabled cycle skips, and the autonudge loops fire regardless of the
-                # enabled flag — so without this a disabled app keeps a slot's
-                # _trust=True and its loop nudging past the 24h cap. Deactivate every
-                # research loop and clear its slot trust first; re-enabling
-                # re-establishes trust and re-arms the loop in the per-campaign body.
-                await _suspend_research_loops_while_disabled(state)
                 continue
 
             def _read_active_campaigns() -> list[sqlite3.Row]:
                 db = storage._get_db()
                 try:
                     return db.execute(
-                        "SELECT id, idle_secs, max_cycles, started_at, auto_approve, execution_mode "
-                        "FROM campaigns WHERE status = ?",
+                        "SELECT id, idle_secs, max_cycles, started_at, auto_approve, "
+                        "execution_mode, worker_slot_key FROM campaigns WHERE status = ?",
                         (CampaignStatus.RUNNING,),
                     ).fetchall()
                 finally:
@@ -440,9 +493,10 @@ async def _watchdog_loop(app: web.Application | None = None) -> None:
                 if row["execution_mode"] == "workflow":
                     await workflow_mode._poll_workflow_campaign(cid, state, row["started_at"])
                     continue
-                slot_key = agent_mode.research_slot_key(cid)
-                slot = state._slots.get(slot_key) if state is not None else None
-                svc = agent_mode._autonudge_instance()
+                slot_key = agent_mode.worker_keys(cid, row["worker_slot_key"])[0]
+                slot = await _live_worker_slot(state, slot_key)
+                running = slot is not None and _worker_running(state, slot_key)
+                svc = agent_mode._autonudge_instance(state)
                 loop = svc.get_by_slot(slot_key) if svc is not None else None
                 started = row["started_at"]
                 run_newly_observed = cid not in last_counts or last_ts.get(cid, 0.0) < (
@@ -450,11 +504,7 @@ async def _watchdog_loop(app: web.Application | None = None) -> None:
                 )
                 if loop is not None and not loop.active:
                     stopped_reason = str(getattr(loop, "stopped_reason", "") or "")
-                    if (
-                        stopped_reason == agent_mode.AUTONUDGE_STOP_REASON
-                        or stopped_reason in agent_mode.FAILURE_STANDDOWN_REASONS
-                        or stopped_reason in _FINDING_VERDICT_BY_STOP_REASON
-                    ):
+                    if _terminal_stop(stopped_reason):
                         if run_newly_observed:
                             # A resume marks the campaign RUNNING before _launch_loop
                             # removes the previous run's tombstone. Establish this
@@ -468,9 +518,9 @@ async def _watchdog_loop(app: web.Application | None = None) -> None:
                         # The directive or finding is published inside the worker
                         # turn. Removing its loop before that turn exits would cancel
                         # the firing timer and destroy the response/bookkeeping.
-                        if slot is not None and slot.running:
+                        if running:
                             if started and time.time() - started > _TRUST_TTL_SECS:
-                                revoke_slot_trust(state, slot)
+                                agent_mode.release_worker_trust(slot_key, slot)
                             continue
                         if run_newly_observed:
                             continue
@@ -482,40 +532,62 @@ async def _watchdog_loop(app: web.Application | None = None) -> None:
                             last_ts,
                             observed_started_at=started,
                             stopped_reason=stopped_reason,
-                            verdict=(
-                                _FINDING_VERDICT_BY_STOP_REASON[stopped_reason]
-                                if stopped_reason in _FINDING_VERDICT_BY_STOP_REASON
-                                else None
-                            ),
+                            verdict=_finding_verdict(stopped_reason),
+                            slot_key=slot_key,
                         )
                         continue
-                # A person (or a policy) revoked the trust: stop the worker loop and
+                # A person (or a policy) revoked the grant: stop the worker loop and
                 # park for re-authorization instead of granting it back. The record
                 # stays until a start or Resume, so a failed park or an answer in the
-                # guidance box parks again on the next poll rather than re-trusting. Checked
-                # before the 24h cap, whose release would erase the person's record.
-                if slot is not None and agent_mode.worker_trust_revoked(slot_key, slot):
-                    agent_mode.release_worker_trust(state, slot_key, slot, forget=False)
+                # guidance box parks again on the next poll rather than re-granting.
+                # The 24h cap is checked first: the grant ends there by itself.
+                past_cap = bool(started and time.time() - started > _TRUST_TTL_SECS)
+                if (
+                    not past_cap
+                    and slot is not None
+                    and agent_mode.worker_trust_revoked(slot_key, slot)
+                ):
+                    agent_mode.release_worker_trust(slot_key, slot, forget=False)
                     if svc is not None and loop is not None and loop.active:
-                        await svc.update(loop.id, active=False)
+                        await agent_mode.pause_loop(svc, loop.id)
                     await _expire_trust(cid, started, revoked=True)
                     continue
-                # 24h auto-approve cap: expire trust and require re-authorization.
-                if started and time.time() - started > _TRUST_TTL_SECS:
+                # 24h auto-approve cap: end the grant and require re-authorization.
+                if past_cap:
                     if slot is not None:
-                        agent_mode.release_worker_trust(state, slot_key, slot)
+                        agent_mode.release_worker_trust(slot_key, slot)
                     await _expire_trust(cid, started)
                     continue
-                # Re-establish worker trust on a new slot (restart-durable; bounded above).
-                if slot is not None and not slot._trust:
-                    agent_mode.grant_worker_trust(state, slot_key, slot)
-                    lifecycle._audit("campaign_trust_reestablished", cid)
-                # Re-arm the autonudge loop if a prior app-disable deactivated it
-                # (see _suspend_research_loops_while_disabled at the enabled guard).
-                # Source stops and failure stand-downs never reach here: both
-                # settle the campaign above.
-                if svc is not None and loop is not None and not loop.active:
-                    await svc.update(loop.id, active=True)
+                # Grant a new worker slot (restart-durable; bounded above).
+                if slot is not None and agent_mode.worker_needs_grant(slot_key, slot):
+                    if agent_mode.grant_worker_trust(
+                        slot_key, slot, ttl_secs=agent_mode.grant_ttl(started, _TRUST_TTL_SECS)
+                    ):
+                        lifecycle._audit("campaign_trust_reestablished", cid)
+                # A campaign model the slot could not take mid-turn lands between turns.
+                waiting_model = agent_mode.pending_model(slot_key)
+                if waiting_model is not None and slot is not None and not running:
+                    agent_mode.apply_campaign_model(state, slot, slot_key, waiting_model)
+                # Revive the loop a plain pause or an app disable stopped. Source
+                # stops, failure stand-downs and spent bounds never reach here: they
+                # settle the campaign above. A stop the gateway does not let an app
+                # revive stays stopped, and the stall verdict settles the run.
+                if (
+                    svc is not None
+                    and loop is not None
+                    and not loop.active
+                    and slot is not None
+                    and str(getattr(loop, "stopped_reason", "") or "")
+                    in agent_mode.REVIVABLE_STOP_REASONS
+                    and loop.id not in unrevivable
+                ):
+                    update = _host.nudge_update(svc)
+                    try:
+                        revived = await update(loop.id, active=True) if update else None
+                    except PermissionError:
+                        revived = None
+                    if revived is None:
+                        unrevivable.add(loop.id)
                 # Attended: pause for the user. Unattended: discard the stray
                 # question + keep running (code-enforced; see helper).
                 if _should_pause_for_question(cid, bool(row["auto_approve"])):
@@ -561,15 +633,15 @@ async def _watchdog_loop(app: web.Application | None = None) -> None:
                     elif check_stagnation(cid):
                         finding_verdict = CampaignStatus.STAGNANT
                     if finding_verdict is not None:
-                        if slot is not None and slot.running:
-                            # Updating during AutoNudge's fire window does not
+                        if running:
+                            # Pausing during AutoNudge's fire window does not
                             # cancel that timer. It prevents another turn while
                             # this verdict waits for the current turn to finish.
                             if svc is not None and loop is not None and loop.active:
-                                await svc.update(
+                                await agent_mode.pause_loop(
+                                    svc,
                                     loop.id,
-                                    active=False,
-                                    stopped_reason=f"campaign_{finding_verdict.value}",
+                                    marker=agent_mode.campaign_marker(finding_verdict),
                                 )
                             continue
                         await _settle_campaign_from_watchdog(
@@ -579,9 +651,10 @@ async def _watchdog_loop(app: web.Application | None = None) -> None:
                             last_ts,
                             observed_started_at=started,
                             verdict=finding_verdict,
+                            slot_key=slot_key,
                         )
                 elif cid in last_ts:
-                    if slot is not None and slot.running:
+                    if running:
                         # Agent is actively working this cycle (deep research can
                         # take minutes) — alive, not unresponsive. Refresh liveness.
                         last_ts[cid] = time.time()
@@ -603,6 +676,7 @@ async def _watchdog_loop(app: web.Application | None = None) -> None:
                             last_counts,
                             last_ts,
                             observed_started_at=started,
+                            slot_key=slot_key,
                         )
         except asyncio.CancelledError:
             break

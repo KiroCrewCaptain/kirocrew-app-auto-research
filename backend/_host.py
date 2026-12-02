@@ -1,50 +1,59 @@
 """Every place Research Lab reaches into the Kiro Crew gateway, in one module.
 
-An external app's Python runs inside the gateway process. Research Lab needs
-three kinds of host surface:
+An external app's Python runs inside the gateway process. Research Lab needs two
+kinds of host surface, and both are public:
 
 1. **The App Kit context** handed to its hooks (``ctx``): the data directory,
-   outbound redaction (``ctx.scrub``), the audit log (``ctx.audit``), the
-   app's own enabled switch (``ctx.lifecycle``), the gateway's aiohttp
-   application (``ctx.http_app``, granted because the manifest declares
-   routes) and health reporting (``ctx.health``). These are public seams. Each
-   is read off the context with ``getattr`` and has a fallback that is never
-   MORE permissive than the host: no scrubber masks every string, no audit
-   sink logs locally, no lifecycle seam stands every campaign down.
+   outbound redaction (``ctx.scrub``), the audit log (``ctx.audit``), the app's
+   own enabled switch (``ctx.lifecycle``, level 2), the gateway's aiohttp
+   application (``ctx.http_app``, granted because the manifest declares routes),
+   health reporting (``ctx.health``), the campaign worker's chat slot and its
+   AutoNudge loop (``ctx.chat_slots``, ``permissions.chatSlots``), its bounded
+   auto-approve grant (``ctx.auto_approve``, ``permissions.workerAutoApprove``),
+   tool-less one-shot model calls (``ctx.turns``, ``permissions.agentTurns``), the
+   dashboard's model list (``ctx.model_list``, level 26), the app token and the
+   gateway origin for the two host routes the manifest declares
+   (``ctx.app_token()``, ``ctx.gateway_origin()``, level 5, see ``_gateway_api``)
+   and the app's own Dynamic Workflow runs (``ctx.workflows``, level 35). Each is
+   read off the context with ``getattr`` and has a fallback that is never MORE
+   permissive than the host: no scrubber masks every string, no audit sink logs
+   locally, no lifecycle seam stands every campaign down, no chat slot seam
+   launches no worker.
 
-2. **Gateway services with no App Kit seam yet.** A campaign drives worker chat
-   slots through the host's autonudge loops, ingests its report into the
-   Knowledge Library and publishes an artifact. (Its Dynamic Workflow runs go
-   through ``ctx.workflows``, App Kit level 35: see :func:`workflows`.)
-   None of that has a public seam, so it is resolved from the running gateway
-   here by name through :func:`_host_attr` (``importlib``). Services and
-   functions are looked up when an operation calls for them; the AutoNudge
-   stop-reason constants, ``LLMPool``, ``ArtifactStore``, the three exception
-   types and ``OnLoopDBGuard`` are looked up once, when this module is
-   imported, each with a fallback (``None``, a stand-in class or a literal).
-   When the gateway does not provide one, the operation that needs it is
-   REFUSED with a reason the page shows, never run some other way, and
-   ``register_routes`` reports the reason through ``ctx.health``.
-   ``PORTING.md`` lists each one as a gap with the generic seam that would
-   replace it.
+2. **The backend SDK**, ``kiro_crew.apps.backend_sdk`` (App Kit
+   ``api-reference.md``, "Backend SDK"): the gateway's own owner-only file
+   helpers, its atomic write and tolerant JSON read, its link check and its
+   suspend-aware clock. Each is a delegate to the control the gateway itself
+   enforces, so a check tightened later reaches the app with the wheel.
 
-3. **Runtime objects the gateway already hands every route.** ``request.app``
-   (and ``ctx.http_app``, the same object) carries the dashboard state under
-   ``"state"`` and the Knowledge pipeline under ``"knowledge_pipeline"``. The
-   built-in read them the same way; their shape is feature-detected where it is
-   used.
+Two names come from App Kit level 36 and are feature-detected on the object the
+seam returns, never assumed from a level: the AutoNudge view's ``update`` (pause,
+pause with a verdict marker, revive) and the grant handle's ``holds``. Without
+``update`` agent mode refuses to start; without ``holds`` a person's revoke of
+the worker's grant is not detected (the app never grants the same slot again
+either). :func:`capability_issues` names both.
 
-Nothing else in ``backend/`` names ``kiro_crew`` (``tests/test_no_host_imports.py``
-pins that), and this module has no ``import kiro_crew`` statement: every host
-name goes through :func:`_host_attr`, so a missing one never breaks the load.
+:func:`sdk` resolves a backend SDK name when the importing module binds it, so a
+test that patches the binding on the app's module still reaches it. Every SDK
+name used here was published by App Kit level :data:`REQUIRED_SDK_LEVEL` at the
+latest, and the package's own ``SDK_LEVEL`` is checked as well as each name: on
+an older gateway the whole package reads as absent. When a name is missing,
+:func:`sdk` returns a stand-in that REFUSES: calling it raises
+:class:`HostCapabilityMissing`, so the operation that needed it stops instead of
+running some other way.
+
+Nothing else in ``backend/`` or ``workflows/`` names ``kiro_crew``
+(``tests/test_no_host_imports.py`` pins that), and this module names one host
+module, the backend SDK, lazily and by name through :func:`_host_attr`
+(``importlib``), so a missing one never breaks the load.
 """
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import logging
 import threading
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -53,8 +62,24 @@ logger = logging.getLogger("kirocrew.app.auto-research")
 
 APP_NAME = "auto-research"
 
-#: The App Kit seam level this app is written against: structural route records.
-REQUIRED_SDK_LEVEL = 1
+#: The public backend SDK package, the one host module this app names.
+SDK = "kiro_crew.apps.backend_sdk"
+
+#: The App Kit seam level that publishes every host name this app relies on.
+#: Level 35 added ``ctx.workflows``; every other name used here is older
+#: (``ctx.model_list`` and ``on_behalf_of`` on ``ctx.turns.run_oneshot`` are 26,
+#: the chat slot ``status``, ``set_model`` and ``nudge_stop_reasons`` are 24, the
+#: SDK's ``mkdirs_owner_only``, ``owner_only_opener_for``,
+#: ``prepare_owner_only_sqlite``, ``read_json_or`` and ``awake_now`` are 22).
+REQUIRED_SDK_LEVEL = 35
+
+#: The level that added the two feature-detected names: the AutoNudge view's
+#: ``update`` and the grant handle's ``holds``. Never compared with the host's
+#: level; it names the level for the health report and the pin.
+LOOP_CONTROL_SDK_LEVEL = 36
+
+#: The level at which the gateway accepts this app's structural route records.
+ROUTE_RECORDS_SDK_LEVEL = 1
 
 
 # ── host resolution ─────────────────────────────────────────────────────────
@@ -63,17 +88,105 @@ REQUIRED_SDK_LEVEL = 1
 def _host_attr(module: str, name: str) -> Any | None:
     """``module.name`` from the running gateway, or ``None`` when it has none.
 
-    The one seam tests replace to model an older or stripped-down gateway.
+    The one seam tests replace to model an older or stripped-down gateway. A name
+    whose binding fails is not provided.
     """
     try:
         mod = importlib.import_module(module)
-    except Exception:  # noqa: BLE001 - any import failure means "not provided"
+        return getattr(mod, name, None)
+    except Exception:  # noqa: BLE001 - any import or binding failure means "not provided"
         return None
-    return getattr(mod, name, None)
 
 
-class HostCapabilityMissing(RuntimeError):
-    """The gateway does not provide a service this operation requires."""
+def sdk_package_level() -> int:
+    """The backend SDK's own ``SDK_LEVEL``; 0 when the package is absent."""
+    level = _host_attr(SDK, "SDK_LEVEL")
+    return level if isinstance(level, int) and not isinstance(level, bool) else 0
+
+
+def _sdk(name: str) -> Any | None:
+    """One backend SDK name, or ``None`` when the package is absent or too old."""
+    if sdk_package_level() < REQUIRED_SDK_LEVEL:
+        return None
+    return _host_attr(SDK, name)
+
+
+class HostCapabilityMissing(ImportError):
+    """The gateway does not provide a service this operation requires.
+
+    An ``ImportError``, because it stands for a host name that could not be
+    imported: a caller that guarded the lookup with ``except ImportError`` (or
+    ``except Exception``) keeps its fail-closed branch.
+    """
+
+
+_missing_lock = threading.Lock()
+#: Every host name a lookup could not resolve.
+_missing: set[str] = set()
+
+
+def _note_missing(qualified: str) -> None:
+    with _missing_lock:
+        first = qualified not in _missing
+        _missing.add(qualified)
+    if first:
+        logger.warning("%s: the gateway does not provide %s", APP_NAME, qualified)
+
+
+class Unavailable:
+    """What :func:`sdk` binds for a host name the gateway does not provide.
+
+    Calling it refuses with :class:`HostCapabilityMissing`, and it is falsy, so a
+    caller that feature-detects (``if name:``) reads it as absent.
+    """
+
+    __slots__ = ("_qualified",)
+
+    def __init__(self, qualified: str) -> None:
+        object.__setattr__(self, "_qualified", qualified)
+
+    def __call__(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise HostCapabilityMissing(
+            f"the Kiro Crew gateway does not provide {self._qualified}, which "
+            f"{APP_NAME} needs for this operation"
+        )
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __repr__(self) -> str:
+        return f"<unavailable host name {self._qualified}>"
+
+
+def sdk(name: str) -> Any:
+    """The backend SDK's *name*, or a stand-in that refuses every call."""
+    value = _sdk(name)
+    if value is not None:
+        return value
+    _note_missing(f"{SDK}.{name}")
+    return Unavailable(f"{SDK}.{name}")
+
+
+def require_sdk(name: str) -> Any:
+    """The backend SDK's *name*; raise :class:`HostCapabilityMissing` when absent.
+
+    For a name resolved at CALL time: the caller's own ``try``/``except`` is its
+    fail-closed branch.
+    """
+    value = _sdk(name)
+    if value is not None:
+        return value
+    _note_missing(f"{SDK}.{name}")
+    raise HostCapabilityMissing(
+        f"the Kiro Crew gateway does not provide {SDK}.{name}, which {APP_NAME} needs "
+        "for this operation"
+    )
+
+
+def missing_names() -> list[str]:
+    """Every host name a lookup could not resolve, sorted."""
+    with _missing_lock:
+        return sorted(_missing)
 
 
 # ── route records ───────────────────────────────────────────────────────────
@@ -131,6 +244,14 @@ def bound() -> Any | None:
         return _ctx
 
 
+def _seam(name: str) -> Any | None:
+    """``ctx.<name>`` of the bound context, or ``None`` below :data:`REQUIRED_SDK_LEVEL`."""
+    ctx = bound()
+    if ctx is None or sdk_level(ctx) < REQUIRED_SDK_LEVEL:
+        return None
+    return getattr(ctx, name, None)
+
+
 def workflows() -> Any | None:
     """The bound context's ``ctx.workflows`` (App Kit level 35), or ``None``.
 
@@ -139,7 +260,7 @@ def workflows() -> Any | None:
     started. With no such seam, workflow mode cannot start: nothing here reaches
     the gateway's workflow service any other way.
     """
-    return getattr(bound(), "workflows", None)
+    return _seam("workflows")
 
 
 def data_home() -> Path:
@@ -241,35 +362,7 @@ def audit_log() -> _AuditLog:
     return _AuditLog(sink)
 
 
-# ── gateway services without a seam ─────────────────────────────────────────
-
-#: AutoNudge stop reasons the campaign engine classifies. The literal is the
-#: host's current value, used only on a gateway that does not export the name.
-AUTONUDGE_STOP_REASON: str = (
-    _host_attr("kiro_crew.autonudge", "AUTONUDGE_STOP_REASON") or "autonudge_stop"
-)
-CONSECUTIVE_FAILURE_REASON: str = (
-    _host_attr("kiro_crew.autonudge", "CONSECUTIVE_FAILURE_REASON") or "consecutive_failures"
-)
-SESSION_START_FAILURE_REASON: str = (
-    _host_attr("kiro_crew.autonudge", "SESSION_START_FAILURE_REASON") or "session_start_failures"
-)
-
-
-def autonudge_instance() -> Any | None:
-    """The gateway's AutoNudge service, or ``None`` (agent mode is then refused)."""
-    get_instance = _host_attr("kiro_crew.autonudge", "get_instance")
-    if not callable(get_instance):
-        return None
-    return get_instance()
-
-
-def slot_history_key(slot: Any) -> str:
-    """The conversation-log key of a chat slot, by the gateway's own rule."""
-    fn = _host_attr("kiro_crew.dashboard.chat_utils", "slot_history_key")
-    if not callable(fn):
-        raise HostCapabilityMissing("kiro_crew.dashboard.chat_utils.slot_history_key")
-    return fn(slot)
+# ── the app's own switch (ctx.lifecycle) ────────────────────────────────────
 
 
 def _lifecycle_is_enabled(ctx: Any) -> Callable[[], Any] | None:
@@ -292,170 +385,143 @@ def is_app_enabled(name: str) -> bool:
     return bool(is_enabled())
 
 
-def revoke_slot_trust(state: Any, slot: Any) -> None:
-    """End a worker slot's standing trust by the gateway's own rule.
+# ── the campaign worker: chat slot, AutoNudge loop, grant ───────────────────
 
-    The host's ``revoke_slot_trust`` also clears the ``approval_policy`` that turn
-    admission cached from the flag (the spawn gate and each child's tool approval
-    read that, not the flag) and the flag on slots sharing the session. On a
-    gateway without it the flag alone is cleared, as that gateway's built-in did.
+
+def chat_slots() -> Any | None:
+    """``ctx.chat_slots`` (``permissions.chatSlots``), or ``None``."""
+    return _seam("chat_slots")
+
+
+def nudges(state: Any = None) -> Any | None:
+    """The AutoNudge view of this app's own loops (``ctx.chat_slots.nudges``), or ``None``.
+
+    ``None`` with no chat slot seam, and when AutoNudge is not running. The view
+    lists only loops on live slots this app owns.
     """
-    fn = _host_attr("kiro_crew.dashboard.chat_utils_slots", "revoke_slot_trust")
-    if callable(fn):
-        fn(state, slot)
-        return
-    slot._trust = False
-
-
-def effective_session_key(slot: Any) -> str | None:
-    """The session a chat slot's turns run on, by the gateway's own rule.
-
-    ``None`` on a gateway without it; the caller then stores no session policy,
-    as that gateway's built-in did.
-    """
-    fn = _host_attr("kiro_crew.dashboard.chat_utils_slots", "effective_session_key")
-    if not callable(fn):
+    view = getattr(chat_slots(), "nudges", None)
+    if not callable(view):
         return None
-    return str(fn(slot))
+    return view(state)
 
 
-def register_stopped_loop_tombstone(provider: Any) -> bool:
-    """Answer core's ``stopped_loop_tombstone`` seam for this app; whether it took.
+def nudge_update(view: Any) -> Callable[..., Awaitable[Any]] | None:
+    """The view's ``update`` (App Kit level 36), or ``None`` on an older host."""
+    update = getattr(view, "update", None) if view is not None else None
+    return update if callable(update) else None
 
-    A stop of a campaign worker's legacy loop asks that seam whether to keep the
-    stopped row (the watchdog reads it as a deliberate finish) or remove it. A
-    gateway without the seam answers from its own copy of the predicate.
+
+def nudge_stop_reasons() -> dict[str, str]:
+    """The stop reasons AutoNudge writes on a loop it stopped, by name; ``{}`` without the seam.
+
+    ``stop_directive`` (the worker ended its own loop), ``session_start_failures``
+    and ``consecutive_failures`` (the loop stood down after failing).
     """
-    register = _host_attr("kiro_crew.apps.seams", "register")
-    seam = _host_attr("kiro_crew.apps.seams", "SEAM_STOPPED_LOOP_TOMBSTONE")
-    if not callable(register) or not isinstance(seam, str):
-        return False
+    reasons = getattr(chat_slots(), "nudge_stop_reasons", None)
+    if not callable(reasons):
+        return {}
     try:
-        register(seam, APP_NAME, provider)
-    except ValueError:
-        logger.warning("Research Lab: another app holds the stopped-loop seam", exc_info=True)
-        return False
-    return True
+        answer = reasons()
+    except Exception:  # noqa: BLE001 - a host that cannot say falls back to its literals
+        logger.warning("Research Lab: the gateway could not name its AutoNudge stop reasons")
+        return {}
+    if not isinstance(answer, dict):
+        return {}
+    return {str(k): str(v) for k, v in answer.items() if isinstance(v, str) and v}
 
 
-#: The Knowledge Library's pending-reason property and its import-budget value,
-#: written with a source parked ``pending`` so the Sources list can say why.
-PENDING_REASON_PROP: str = (
-    _host_attr("kiro_crew.knowledge.store", "PENDING_REASON_PROP") or "pending_reason"
-)
-PENDING_REASON_IMPORT_BUDGET: str = (
-    _host_attr("kiro_crew.knowledge.store", "PENDING_REASON_IMPORT_BUDGET") or "import_budget"
-)
-
-#: The gateway's LLM worker pool class (grill and report authoring), or ``None``.
-LLMPool: Any | None = _host_attr("kiro_crew.knowledge.llm_pool", "LLMPool")
-
-#: The gateway's artifact store, or ``None`` (artifact export answers 503).
-ArtifactStore: Any | None = _host_attr("kiro_crew.artifacts", "ArtifactStore")
+def auto_approve() -> Any | None:
+    """``ctx.auto_approve`` (``permissions.workerAutoApprove``), or ``None``."""
+    return _seam("auto_approve")
 
 
-class _NoArtifactNotFound(Exception):
-    """Stand-in that nothing raises, for a gateway with no artifact store."""
+def grant_holds(grants: Any) -> Callable[[Any, str], bool] | None:
+    """The grant handle's ``holds`` (App Kit level 36), or ``None`` on an older host."""
+    holds = getattr(grants, "holds", None) if grants is not None else None
+    return holds if callable(holds) else None
 
 
-ArtifactNotFoundError: type[BaseException] = (
-    _host_attr("kiro_crew.artifacts", "ArtifactNotFoundError") or _NoArtifactNotFound
-)
+# ── one-shot model calls (ctx.turns) ────────────────────────────────────────
 
 
-class _NoChunkBudget(Exception):
-    """Stand-in that nothing raises, for a gateway whose ingestion has no chunk budget."""
+class OneShot:
+    """One tool-less model call through ``ctx.turns.run_oneshot``, bounded by a timeout.
 
-
-ImportChunkBudgetError: type[BaseException] = (
-    _host_attr("kiro_crew.knowledge.ingestion", "ImportChunkBudgetError") or _NoChunkBudget
-)
-
-
-class _NoFileTooLarge(Exception):
-    """Stand-in that nothing raises, for a gateway whose ingestion has no file size cap."""
-
-
-FileTooLargeError: type[BaseException] = (
-    _host_attr("kiro_crew.knowledge.ingestion", "FileTooLargeError") or _NoFileTooLarge
-)
-
-
-class _LocalOnLoopDBGuard:
-    """A gateway without the shared guard: log a blocking DB call made on the loop.
-
-    The host's guard can also raise in its strict mode; this stand-in only logs,
-    because it has no switch to read. Every call site is offloaded already.
+    Shaped like the pool the built-in used (``await send(prompt, timeout=...)``),
+    so the grill and the report draft keep their own fallbacks: any refusal or
+    failure raises, and the caller degrades.
     """
 
-    def __init__(self, *, label: str, remedy: str, **_ignored: Any) -> None:
-        self.label = label
-        self.remedy = remedy
+    def __init__(self, turns: Any, *, label: str, on_behalf_of: Any = None) -> None:
+        self._turns = turns
+        self._label = label
+        self._on_behalf_of = on_behalf_of
 
-    def check(self) -> None:
-        import asyncio
-
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        logger.warning("%s opened on the event loop. %s", self.label, self.remedy)
-
-
-OnLoopDBGuard: Any = _host_attr("kiro_crew.on_loop_db", "OnLoopDBGuard") or _LocalOnLoopDBGuard
+    async def send(self, prompt: str, timeout: float) -> str:
+        reply = await asyncio.wait_for(
+            self._turns.run_oneshot(prompt, label=self._label, on_behalf_of=self._on_behalf_of),
+            timeout,
+        )
+        return reply if isinstance(reply, str) else ""
 
 
-def awake_now() -> float:
-    """Seconds on a clock that stands still while the host sleeps (host's), else monotonic."""
-    fn = _host_attr("kiro_crew.platform_compat", "awake_now")
-    if callable(fn):
-        return float(fn())
-    return time.monotonic()
+def oneshot(label: str, request: Any = None) -> OneShot | None:
+    """A :class:`OneShot` on the bound context's ``ctx.turns``, or ``None`` without it.
 
-
-def models_handler() -> Any | None:
-    """The gateway's own ``GET /api/models`` handler, or ``None``.
-
-    The page's model picker needs the list the dashboard's pickers show, and
-    ``/api/models`` is outside this app's API grant; ``GET /models`` answers it
-    by calling the host's handler for the same request.
+    *request* is the aiohttp request a person's click waits on; it is handed on
+    as ``on_behalf_of`` (level 26), so the turn is charged to that person. Any
+    other object is not handed on.
     """
-    fn = _host_attr("kiro_crew.dashboard.handlers", "api_models")
+    turns = _seam("turns")
+    if turns is None or not callable(getattr(turns, "run_oneshot", None)):
+        return None
+    from aiohttp import web
+
+    on_behalf_of = request if isinstance(request, web.BaseRequest) else None
+    return OneShot(turns, label=label, on_behalf_of=on_behalf_of)
+
+
+# ── the dashboard's model list (ctx.model_list) ─────────────────────────────
+
+
+def model_list() -> Callable[[Any], Awaitable[Any]] | None:
+    """``ctx.model_list`` (level 26): the dashboard's ``GET /api/models`` answer, or ``None``."""
+    fn = _seam("model_list")
     return fn if callable(fn) else None
 
 
-#: What each group of host services is needed for, for the health report.
-_CAPABILITIES: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
-    (
-        "agent-mode campaigns cannot run: this Kiro Crew has no AutoNudge service for apps",
-        (
-            ("kiro_crew.autonudge", "get_instance"),
-            ("kiro_crew.dashboard.chat_utils", "slot_history_key"),
-        ),
-    ),
-    (
-        "the question planner and the polished report fall back: this Kiro Crew has no LLM pool",
-        (("kiro_crew.knowledge.llm_pool", "LLMPool"),),
-    ),
-    (
-        "report export is refused: this Kiro Crew has no artifact store",
-        (("kiro_crew.artifacts", "ArtifactStore"),),
-    ),
-    (
-        "the model picker offers only the default: this Kiro Crew cannot list models for apps",
-        (("kiro_crew.dashboard.handlers", "api_models"),),
-    ),
-)
+# ── health ──────────────────────────────────────────────────────────────────
+
+
+def _loop_control(slots: Any, level: int) -> bool:
+    """Whether the AutoNudge view has ``update``: read off a live view when AutoNudge
+    runs, else answered from the host's level (it may not have started yet)."""
+    view_fn = getattr(slots, "nudges", None)
+    try:
+        view = view_fn() if callable(view_fn) else None
+    except Exception:  # noqa: BLE001 - a view that cannot be read is judged by level
+        view = None
+    if view is not None:
+        return nudge_update(view) is not None
+    return level >= LOOP_CONTROL_SDK_LEVEL
 
 
 def capability_issues(ctx: Any) -> list[str]:
     """Why this gateway serves Research Lab only in part; ``[]`` when it serves all of it."""
     issues: list[str] = []
-    if sdk_level(ctx) < REQUIRED_SDK_LEVEL:
+    level = sdk_level(ctx)
+    if level < ROUTE_RECORDS_SDK_LEVEL:
         issues.append(
             "the API answers 404: this Kiro Crew does not accept app route records "
-            f"(App Kit level {sdk_level(ctx)}, Research Lab needs {REQUIRED_SDK_LEVEL})"
+            f"(App Kit level {level}, Research Lab needs {ROUTE_RECORDS_SDK_LEVEL})"
         )
+    if level < REQUIRED_SDK_LEVEL or sdk_package_level() < REQUIRED_SDK_LEVEL:
+        issues.append(
+            f"this Kiro Crew is below App Kit level {REQUIRED_SDK_LEVEL}, which Research Lab "
+            "needs: campaign files, workers, exports and the model list are refused. "
+            "Update Kiro Crew."
+        )
+        return issues
     if not callable(getattr(getattr(ctx, "scrub", None), "outbound", None)):
         issues.append("findings are masked: this Kiro Crew has no redaction seam for apps")
     if getattr(ctx, "http_app", None) is None:
@@ -472,7 +538,47 @@ def capability_issues(ctx: Any) -> list[str]:
             "workflow-mode campaigns cannot start: this Kiro Crew does not run an app's own "
             "workflows (no ctx.workflows, App Kit level 35)"
         )
-    for issue, names in _CAPABILITIES:
-        if any(_host_attr(module, name) is None for module, name in names):
-            issues.append(issue)
+    slots = getattr(ctx, "chat_slots", None)
+    if slots is None:
+        issues.append(
+            "agent-mode campaigns cannot start: this Kiro Crew does not give the app its "
+            "own chat slots (no ctx.chat_slots; permissions.chatSlots)"
+        )
+    elif not _loop_control(slots, level):
+        issues.append(
+            "agent-mode campaigns cannot start: this Kiro Crew cannot pause or revive the "
+            f"app's own AutoNudge loops (App Kit level {LOOP_CONTROL_SDK_LEVEL})"
+        )
+    grants = getattr(ctx, "auto_approve", None)
+    if grants is None:
+        issues.append(
+            "campaign workers ask for every tool approval: this Kiro Crew gives the app no "
+            "worker auto-approve grant (no ctx.auto_approve; permissions.workerAutoApprove)"
+        )
+    elif grant_holds(grants) is None:
+        issues.append(
+            "a person's revoke of a campaign worker's auto-approval is not detected: this "
+            f"Kiro Crew cannot say whether the app's grant is held (App Kit level "
+            f"{LOOP_CONTROL_SDK_LEVEL})"
+        )
+    turns = getattr(ctx, "turns", None)
+    if turns is None or not callable(getattr(turns, "run_oneshot", None)):
+        issues.append(
+            "the question planner and the polished report fall back: this Kiro Crew runs "
+            "no one-shot model calls for the app (no ctx.turns; permissions.agentTurns)"
+        )
+    if not callable(getattr(ctx, "model_list", None)):
+        issues.append(
+            "the model picker offers only the default: this Kiro Crew cannot list models "
+            "for apps (no ctx.model_list, App Kit level 26)"
+        )
+    if not callable(getattr(ctx, "gateway_origin", None)) or not callable(
+        getattr(ctx, "app_token", None)
+    ):
+        issues.append(
+            "report export and add-to-knowledge are refused: this Kiro Crew gives the app no "
+            "token or origin to call its declared routes (App Kit level 5)"
+        )
+    for name in missing_names():
+        issues.append(f"the gateway does not provide {name}; the operations that need it refuse")
     return issues

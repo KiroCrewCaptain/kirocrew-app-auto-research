@@ -213,16 +213,26 @@ Someone turned off the research agent's tool approval, for example with the
 chat's **Trust** switch. Research Lab does not turn it back on by itself.
 Choose **Resume** when you want the campaign to continue.
 
+**The campaign failed with “Agent mode cannot start: …”.**
+This Kiro Crew does not offer everything the research agent needs yet; the
+message says what is missing. Update Kiro Crew, or create the campaign in
+**Dynamic Workflow** mode. If the message asks you to fork the campaign, choose
+**Fork & Challenge**: the fork keeps the findings and starts a new agent.
+
+**The campaign stopped with “The research worker reached the runtime limit …”.**
+Kiro Crew ends every app's agent loop after the time its owner set for
+monitoring loops. Your findings are kept; choose **Resume** to continue.
+
 ## Development
 
 This repository is the externally packaged form of the `auto-research` app that
-ships built into Kiro Crew. The two share a name, a version and the same
-permissions, so a later Kiro Crew release can move an existing built-in install
-onto this source in place, at a commit pinned in that release. Until a user's
+ships built into Kiro Crew. The two share a name and the same permissions, so a
+later Kiro Crew release can move an existing built-in install onto this source
+in place, at a commit pinned in that release. Until a user's
 Kiro Crew does that, it keeps running its built-in copy, and nothing here
 changes what they run. [PORTING.md](PORTING.md) lists every place this copy
-differs from the built-in and why, what Kiro Crew still has no public seam
-for, and what Kiro Crew lands with the pin (a refusal at the adoption swap
+differs from the built-in and why, which public seam each host service comes
+through, and what Kiro Crew lands with the pin (a refusal at the adoption swap
 for a campaigns database still outside the folder an adoption keeps,
 kirodotdev/KiroCrew#36321, now on Kiro Crew `main`).
 
@@ -231,7 +241,8 @@ kirodotdev/KiroCrew#36321, now on Kiro Crew `main`).
 | `app.json` | The app manifest, including the `ui` entry, the three `backend.hooks` and the `l10n` listing copy |
 | `backend/handlers.py` | The 17 in-gateway routes, `on_startup` / `on_shutdown`, and the historic `handlers.<name>` facade |
 | `backend/campaign/` | The campaign engine: storage, lifecycle, the agent and workflow modes, the watchdog, the planner, publication |
-| `backend/_host.py`, `backend/_fs.py` | The only modules that touch the gateway (by name, through `importlib`) |
+| `backend/_host.py` | The only module that names the gateway: the App Kit context's seams and the backend SDK (by name, through `importlib`) |
+| `backend/_fs.py`, `backend/_gateway_api.py` | The file helpers (the backend SDK's) and the two declared gateway routes, called with the app token |
 | `backend/_runtime.py` | State the three hooks share |
 | `backend/seams.py` | The app's answer to Kiro Crew's stopped-loop seam |
 | `backend/_compat.py`, `_json.py` | Small helpers restated from Kiro Crew |
@@ -246,20 +257,30 @@ kirodotdev/KiroCrew#36321, now on Kiro Crew `main`).
 
 ### What it needs from Kiro Crew
 
-Kiro Crew 0.13.0 or later (`minKiroCrewVersion`): App Kit level 1 structural
-route records (a 0.12.x gateway skips them, so the app's API would answer 404
-there), plus `ctx.scrub` (redaction of everything the agent wrote before it is
-shown), `ctx.audit` (the security event log), `ctx.lifecycle` (App Kit level 2:
-whether the app is switched on; without it every campaign stands down) and
-`ctx.http_app` (the dashboard state the watchdog reads). A campaign also drives gateway services no App Kit
-seam offers yet: the AutoNudge loop service, worker chat slots, Dynamic
-Workflow runs, the Knowledge Library, the artifact store and the LLM pool.
-`backend/_host.py` looks each up by name through `importlib`: services when an
-operation calls for them, and a few constants and classes (such as the LLM pool
-and the artifact store) once, when the hooks load. It refuses or degrades the
-operation when one is missing, and `register_routes` reports what is missing
-through the app's health. No other backend module but `_fs.py` names
-`kiro_crew` (`tests/test_no_host_imports.py`).
+Kiro Crew 0.13.0 or later (`minKiroCrewVersion`) serves the app's routes (App
+Kit level 1 structural route records). Everything else comes through public
+seams, all published by App Kit level 35, with two level-36 names detected when
+they are used:
+
+- the App Kit context: `ctx.scrub` (redaction of everything the agent wrote
+  before it is shown), `ctx.audit` (the security event log), `ctx.lifecycle`
+  (whether the app is switched on; without it every campaign stands down),
+  `ctx.http_app` (the dashboard state the watchdog hands on), `ctx.chat_slots`
+  (the research agent's chat slot and its AutoNudge loop; level 36 adds the
+  loop's pause and revive), `ctx.auto_approve` (the agent's bounded tool
+  approval; level 36 adds the check for a revoke), `ctx.turns` (the question
+  planner and the report draft), `ctx.model_list` (the model picker),
+  `ctx.workflows` (Dynamic Workflow mode), and `ctx.app_token()` with
+  `ctx.gateway_origin()` for the two Kiro Crew routes the manifest declares (the
+  Knowledge Library upload and the artifact create);
+- the backend SDK (`kiro_crew.apps.backend_sdk`): the owner-only file helpers,
+  the atomic write, the tolerant JSON read and the sleep-aware clock.
+
+`backend/_host.py` is the only module that names Kiro Crew, and it names the
+backend SDK alone, by name through `importlib`
+(`tests/test_no_host_imports.py`). An operation whose seam is missing is refused
+or degraded, never run another way, and `register_routes` reports what is
+missing through the app's health.
 
 ### Install from a clone
 

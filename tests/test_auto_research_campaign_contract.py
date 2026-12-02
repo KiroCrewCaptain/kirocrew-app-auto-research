@@ -22,8 +22,12 @@ Covered here, beyond the per-feature suites next door:
 Ported from Kiro Crew's ``test/test_auto_research_campaign_contract.py``. What
 moved: the host collaborators the built-in imported now resolve through
 ``backend._host`` / ``_fs`` / ``_compat`` / ``_json`` (their identity table
-below), the route table is the ``hooks.routes`` record list, and registration
-is ``register_routes(ctx)`` plus ``on_startup`` / ``on_shutdown``.
+below), and only to public surfaces: the backend SDK's own functions and the
+seams on the bound context. The names that stood for a private gateway object
+(the AutoNudge constants, the LLM pool, the artifact store, the knowledge
+ingestion errors, the slot history key, the shutdown suspension) are retired
+(``_RETIRED_NAMES``). The route table is the ``hooks.routes`` record list, and
+registration is ``register_routes(ctx)`` plus ``on_startup`` / ``on_shutdown``.
 """
 
 from __future__ import annotations
@@ -44,6 +48,7 @@ from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 
 from backend import handlers as h
+from host_seam_fakes import FakeAutoNudge, FakeGateway, FakeState, worker_slot
 from kiro_crew.testing.wait import async_wait_until, await_until
 from workflow_seam_helpers import bind_workflows
 
@@ -53,11 +58,11 @@ _HANDLERS_LOGGER = "kirocrew.app.auto-research"
 # Every name ``handlers`` exposes to importers and patches, minus the stdlib
 # modules and typing helpers imported only for its own use.
 _HISTORIC_NAMES = """
-asyncio web _sq AUTO_RESEARCH_APP is_campaign_id is_research_slot_key research_slot_key
-RESEARCH_WORKFLOW_SOURCE build_workflow_args is_app_enabled AUTONUDGE_STOP_REASON
-_autonudge_instance data_home slot_history_key ImportChunkBudgetError LLMPool
+asyncio web _sq AUTO_RESEARCH_APP is_campaign_id research_slot_key
+RESEARCH_WORKFLOW_SOURCE build_workflow_args is_app_enabled stop_directive_reason
+_autonudge_instance data_home
 _extract_json_of_type OnLoopDBGuard is_link_or_junction unlink_link_or_junction
-ArtifactNotFoundError ArtifactStore _HAS_ARTIFACTS redact
+redact
 _HAS_SECURITY sel logger _UNTRUSTED_DATA_NOTICE
 _fence_untrusted RESEARCH_DIR DB_PATH research_dir db_path _DB_INIT_LOCK
 _INITIALIZED_DBS MAX_CYCLES_HARD_CAP VALID_EXECUTION_MODES DEFAULT_EXECUTION_MODE
@@ -75,7 +80,7 @@ create_campaign update_campaign_status _redact_campaign get_campaign list_campai
 delete_campaign _watchdog_task _SSE_QUEUE_MAXSIZE _sse_queues _campaign_transition_locks
 _campaign_transition_lock _settle_before_cancellation _guarded_txn _sse_from_thread
 _guarded_transition _expire_trust _emit_sse _should_pause_for_question
-_suspend_research_loops_while_disabled _WORKER_DONE_FILENAME _WORKER_DONE_MAX_BYTES
+_WORKER_DONE_FILENAME _WORKER_DONE_MAX_BYTES
 _read_worker_done _clear_worker_done_marker _stalled_campaign_verdict
 _persist_new_cycle_bookkeeping _record_new_cycle_from_watchdog _campaign_run_has_status
 _campaign_run_is_current _settle_campaign_from_watchdog _watchdog_loop _require_auth
@@ -94,42 +99,45 @@ _handle_knowledge_status _handle_to_knowledge _handle_add_question _handle_strea
 _handle_grill_tree register_routes on_startup on_shutdown ROUTES
 """.split()
 
+# Names the built-in's namespace bound for a private gateway object. They are gone:
+# each operation reaches the gateway through a public seam instead.
+_RETIRED_NAMES = """
+is_research_slot_key AUTONUDGE_STOP_REASON slot_history_key ImportChunkBudgetError
+LLMPool ArtifactNotFoundError ArtifactStore _HAS_ARTIFACTS
+_suspend_research_loops_while_disabled _grill_llm_pool _bg_tasks
+""".split()
+
 # Collaborators ``handlers`` imported: (defining module, attribute) whose object
 # ``handlers.<name>`` must still be, so a patch of either spelling is one patch.
 _IMPORTED_IDENTITIES = {
     "_sq": ("backend", "subquestion_queue"),
     "AUTO_RESEARCH_APP": ("backend.session_keys", None),
     "is_campaign_id": ("backend.session_keys", None),
-    "is_research_slot_key": ("backend.session_keys", None),
     "research_slot_key": ("backend.session_keys", None),
     "RESEARCH_WORKFLOW_SOURCE": ("backend.workflow_template", None),
     "build_workflow_args": ("backend.workflow_template", None),
     "is_app_enabled": ("backend._host", None),
-    "AUTONUDGE_STOP_REASON": ("backend._host", None),
-    "_autonudge_instance": ("backend._host", "autonudge_instance"),
     "data_home": ("backend._host", None),
-    "slot_history_key": ("backend._host", None),
-    "ImportChunkBudgetError": ("backend._host", None),
     "_extract_json_of_type": ("backend._json", None),
-    "OnLoopDBGuard": ("backend._host", None),
+    "OnLoopDBGuard": ("backend.campaign.storage", None),
     "is_link_or_junction": ("backend._compat", None),
     "unlink_link_or_junction": ("backend._compat", None),
-    "ArtifactNotFoundError": ("backend._host", None),
-    "ArtifactStore": ("backend._host", None),
     "sel": ("backend._host", "audit_log"),
     "web": ("aiohttp", "web"),
     "asyncio": ("asyncio", ""),
 }
 
-# What the host collaborators above resolve to on a gateway that has them: the
-# same objects the built-in imported directly.
-_HOST_IDENTITIES = {
-    "AUTONUDGE_STOP_REASON": ("kiro_crew.autonudge", None),
-    "ImportChunkBudgetError": ("kiro_crew.knowledge.ingestion", None),
-    "OnLoopDBGuard": ("kiro_crew.on_loop_db", None),
-    "ArtifactNotFoundError": ("kiro_crew.artifacts", None),
-    "ArtifactStore": ("kiro_crew.artifacts", None),
-}
+# The backend SDK names ``_fs`` and ``_compat`` reach: ``_host.sdk`` answers the
+# gateway's own public object for each, never a copy.
+_SDK_IDENTITIES = (
+    "atomic_write",
+    "awake_now",
+    "ensure_owner_only_dir",
+    "mkdirs_owner_only",
+    "owner_only_opener_for",
+    "prepare_owner_only_sqlite",
+    "read_json_or",
+)
 
 # The built-in's table under its absolute prefix; ``hooks.routes`` records carry
 # the path relative to it (the registry serves them under the prefix). aiohttp's
@@ -182,7 +190,12 @@ _SCHEMA = [
     (21, "depth_decay", "REAL", 1, "0.5", 0),
     (22, "reserve_fraction", "REAL", 1, "0.15", 0),
     (23, "model", "TEXT", 1, "''", 0),
+    (24, "worker_slot_key", "TEXT", 0, None, 0),
+    (25, "knowledge_source_id", "TEXT", 0, None, 0),
 ]
+
+#: The bookkeeping columns the app keeps for itself and never serves to the page.
+_INTERNAL_COLUMNS = ("worker_slot_key", "knowledge_source_id")
 
 # The table as the first release created it; every later column is migrated in.
 _ORIGINAL_DDL = """CREATE TABLE campaigns (
@@ -207,7 +220,7 @@ def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.fixture
 def _no_autonudge(monkeypatch: pytest.MonkeyPatch) -> None:
     """No live loop registry; classes that drive loop code opt in."""
-    monkeypatch.setattr(h, "_autonudge_instance", lambda: None)
+    monkeypatch.setattr(h, "_autonudge_instance", lambda *_: None)
 
 
 @pytest.fixture(autouse=True)
@@ -354,16 +367,34 @@ class TestHistoricNamespace:
             return
         assert getattr(h, name) is getattr(module, attr or name)
 
-    @pytest.mark.parametrize("name", sorted(_HOST_IDENTITIES))
-    def test_host_collaborators_are_the_gateways_own(self, name: str):
-        module_name, attr = _HOST_IDENTITIES[name]
-        assert getattr(h, name) is getattr(importlib.import_module(module_name), attr or name)
+    def test_names_that_stood_for_private_gateway_objects_are_retired(self):
+        assert [name for name in _RETIRED_NAMES if hasattr(h, name)] == []
+        assert not set(_RETIRED_NAMES) & set(h.__all__)
 
-    def test_the_grill_pool_class_is_the_gateways(self):
+    @pytest.mark.parametrize("name", _SDK_IDENTITIES)
+    def test_file_and_clock_helpers_are_the_public_backend_sdks(self, name: str):
         from backend import _host
-        from kiro_crew.knowledge.llm_pool import LLMPool
+        from kiro_crew.apps import backend_sdk
 
-        assert _host.LLMPool is LLMPool
+        assert _host.sdk(name) is getattr(backend_sdk, name)
+
+    def test_the_grill_and_the_report_ask_a_one_shot_on_ctx_turns(self, bound_ctx):
+        from backend import _host
+
+        req = _req("POST", "grill/expand")
+        pool = h._llm_pool(req, "grill")
+        assert isinstance(pool, _host.OneShot)
+        bound_ctx.turns = None
+        assert h._llm_pool(req, "grill") is None
+
+    @pytest.mark.asyncio
+    async def test_a_one_shot_is_charged_to_the_request_it_answers(self, bound_ctx):
+        bound_ctx.turns.reply = "a reply"
+        req = _req("POST", "grill/expand")
+        assert await h._llm_pool(req, "grill").send("the prompt", timeout=5.0) == "a reply"
+        assert bound_ctx.turns.calls == [
+            {"prompt": "the prompt", "label": "grill", "on_behalf_of": req}
+        ]
 
     def test_status_values_are_the_persisted_strings(self):
         assert [s.value for s in h.CampaignStatus] == [
@@ -438,29 +469,38 @@ class TestRouteRegistration:
         assert not (tmp_path / "apps").exists()
 
     @pytest.mark.asyncio
-    async def test_startup_builds_the_pool_and_task_and_shutdown_reaps_both(
+    async def test_startup_starts_the_watchdog_and_shutdown_reaps_it_and_forgets_grants(
         self, monkeypatch: pytest.MonkeyPatch, bound_ctx
     ):
-        pools: list[Any] = []
+        from backend.campaign import agent_mode
 
-        class _Pool:
-            def __init__(self, pool_size: int) -> None:
-                self.pool_size = pool_size
-                self.shutdown = AsyncMock()
-                pools.append(self)
-
-        monkeypatch.setattr(h, "LLMPool", _Pool)
         monkeypatch.setattr(h, "is_app_enabled", lambda _name: False)
         bound_ctx.http_app = web.Application()
         await h.on_startup(bound_ctx)
         task = h._watchdog_task
         assert task is not None and not task.done()
-        assert h._grill_llm_pool is pools[0]
-        assert pools[0].pool_size == 1
+        agent_mode._held_worker_trust["auto-research-0123abcd"] = object()
         await h.on_shutdown(bound_ctx)
         assert task.done()
-        assert h._watchdog_task is None and h._grill_llm_pool is None
-        pools[0].shutdown.assert_awaited_once_with()
+        assert h._watchdog_task is None
+        # A disable revokes the app's grants at the gateway; a record kept past it
+        # would read as a person's revoke after the re-enable.
+        assert agent_mode._held_worker_trust == {}
+
+    @pytest.mark.asyncio
+    async def test_startup_registers_no_seam_provider_itself(
+        self, monkeypatch: pytest.MonkeyPatch, bound_ctx
+    ):
+        """Core loads ``backend.seams:register`` with its own registry; the hook
+        holds none and reaches no private registry."""
+        from backend import seams
+
+        called: list[Any] = []
+        monkeypatch.setattr(seams, "register", lambda *a: called.append(a) or [])
+        bound_ctx.http_app = None
+        await h.on_startup(bound_ctx)
+        await h.on_shutdown(bound_ctx)
+        assert called == []
 
     @pytest.mark.asyncio
     async def test_startup_without_the_gateway_application_watches_nothing(self, bound_ctx):
@@ -524,6 +564,36 @@ class TestSchemaAndPayloads:
             "reserve_fraction": 0.15,
             "model": "",
         }
+        # A row that never started gets no worker key: its first launch picks the
+        # app's own spelling. Nothing is in the library yet.
+        assert h.storage.worker_slot_key("0123abcd") is None
+        assert h.storage.knowledge_source_id("0123abcd") is None
+
+    def test_a_campaign_that_ran_before_the_migration_keeps_the_builtins_worker(
+        self, _isolate: Path
+    ):
+        """The one-time migration records ``research-<cid>`` on every agent-mode
+        row that ever started, so the slot and transcript it already has are kept."""
+        db = sqlite3.connect(str(_isolate / "t.db"))
+        db.execute(_ORIGINAL_DDL)
+        rows = [
+            ("0123abcd", 5.0, "agent"),
+            ("4567cdef", None, "agent"),
+            ("89abcdef", 5.0, "workflow"),
+        ]
+        db.executemany(
+            "INSERT INTO campaigns (id, name, question, created_at, started_at) "
+            "VALUES (?, 'old', 'an old question that predates migrations', 1.0, ?)",
+            [(cid, started) for cid, started, _mode in rows],
+        )
+        db.commit()
+        db.execute("ALTER TABLE campaigns ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'agent'")
+        db.execute("UPDATE campaigns SET execution_mode = 'workflow' WHERE id = '89abcdef'")
+        db.commit()
+        db.close()
+        assert h.storage.worker_slot_key("0123abcd") == "research-0123abcd"
+        assert h.storage.worker_slot_key("4567cdef") is None
+        assert h.storage.worker_slot_key("89abcdef") is None
 
     def test_create_get_update_delete_shapes(self, _isolate: Path):
         created = h.create_campaign({"question": "How do teams handle API rate limiting today?"})
@@ -532,7 +602,10 @@ class TestSchemaAndPayloads:
         cid = created["id"]
         campaign = h.get_campaign(cid)
         assert campaign is not None
-        assert list(campaign) == [row[1] for row in _SCHEMA] + ["findings", "pending_question"]
+        assert list(campaign) == [
+            row[1] for row in _SCHEMA if row[1] not in _INTERNAL_COLUMNS
+        ] + ["findings", "pending_question"]
+        assert not set(_INTERNAL_COLUMNS) & set(h.list_campaigns()[0])
         status_file = json.loads((_isolate / "r" / cid / "status.json").read_text("utf-8"))
         assert list(status_file) == ["status", "campaign_id", "ts"]
         assert h.update_campaign_status(cid, "running") == {"id": cid, "status": "running"}
@@ -624,25 +697,24 @@ class TestPatchReach:
 
     @pytest.mark.asyncio
     async def test_autonudge_patch_reaches_loop_control(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+        self, monkeypatch: pytest.MonkeyPatch, bound_ctx
     ):
-        from kiro_crew.autonudge import AutoNudgeService
-
-        svc = AutoNudgeService(base_dir=tmp_path / "autonudge")
-        await svc.start()
-        try:
-            monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
-            await svc.add(slot_key="research-0123abcd", message="run", idle_secs=60)
-            await h._stop_loop("0123abcd", remove=True)
-            assert svc.get_by_slot("research-0123abcd") is None
-            paused = await svc.add(slot_key="research-0123abcd", message="run", idle_secs=60)
-            await h._stop_loop("0123abcd", remove=False)
-            assert paused.active is False
-            other = await svc.add(slot_key="research-4567cdef", message="run", idle_secs=60)
-            await h._suspend_research_loops_while_disabled(None)
-            assert other.active is False
-        finally:
-            svc.stop()
+        state = FakeState()
+        worker_slot(state, "0123abcd")
+        worker_slot(state, "4567cdef", legacy=True)
+        service: FakeAutoNudge = bound_ctx.chat_slots.service
+        view = bound_ctx.chat_slots.nudges(state)
+        monkeypatch.setattr(h, "_autonudge_instance", lambda *_: view)
+        await service.add(slot_key="auto-research-0123abcd", message="run", idle_secs=60)
+        await h._stop_loop("0123abcd", remove=True)
+        assert service.get_by_slot("auto-research-0123abcd") is None
+        paused = await service.add(slot_key="auto-research-0123abcd", message="run", idle_secs=60)
+        await h._stop_loop("0123abcd", remove=False)
+        assert (paused.active, paused.stopped_reason) == (False, "manual")
+        # A campaign the built-in ran keeps its research-<cid> worker and loop.
+        legacy = await service.add(slot_key="research-4567cdef", message="run", idle_secs=60)
+        await h._stop_loop("4567cdef", remove=False)
+        assert legacy.active is False
 
     def test_advance_patch_reaches_cycle_bookkeeping(self, monkeypatch: pytest.MonkeyPatch):
         cid = _campaign()
@@ -750,23 +822,24 @@ class TestPatchReach:
         await async_wait_until(lambda: sse.types() == ["complete"])
 
     @pytest.mark.asyncio
-    async def test_artifact_patches_reach_report_status(self, monkeypatch: pytest.MonkeyPatch):
+    async def test_report_status_asks_the_artifact_list(self, bound_ctx):
+        """A slug an earlier copy recorded (no report file of this copy's) is looked
+        for in the library's list; a gateway with no origin is not asked at all."""
         cid = await asyncio.to_thread(_campaign)
         await asyncio.to_thread(_set, cid, report_artifact_slug="slug-1")
-        probed: list[str] = []
-
-        class _Store:
-            def get(self, slug: str) -> object:
-                probed.append(slug)
-                return object()
-
-        monkeypatch.setattr(h, "ArtifactStore", _Store)
-        req = _req("GET", f"campaigns/{cid}/report-status", match={"id": cid})
-        assert _body(await h._handle_report_status(req)) == {"slug": "slug-1"}
-        assert probed == ["slug-1"]
-        monkeypatch.setattr(h, "_HAS_ARTIFACTS", False)
-        assert _body(await h._handle_report_status(req)) == {"slug": None}
-        assert probed == ["slug-1"]
+        async with FakeGateway() as gateway:
+            gateway.bind(bound_ctx)
+            gateway.artifacts["slug-1"] = {
+                "slug": "slug-1", "name": "old", "source_path": "", "content": "", "version": 1
+            }
+            req = _req("GET", f"campaigns/{cid}/report-status", match={"id": cid})
+            assert _body(await h._handle_report_status(req)) == {"slug": "slug-1"}
+            assert [r["query"] for r in gateway.of("list")] == [{}]
+            del gateway.artifacts["slug-1"]
+            assert _body(await h._handle_report_status(req)) == {"slug": None}
+            bound_ctx.gateway_origin = lambda: ""
+            assert _body(await h._handle_report_status(req)) == {"slug": None}
+            assert len(gateway.of("list")) == 2
 
     @pytest.mark.asyncio
     async def test_grill_patch_reaches_the_expand_endpoint(self, monkeypatch: pytest.MonkeyPatch):
@@ -837,16 +910,22 @@ class TestPatchReach:
     async def test_watchdog_patches_reach_the_watchdog_loop(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(h, "POLL_INTERVAL", 0.01)
         enabled = {"value": False}
-        monkeypatch.setattr(h, "is_app_enabled", lambda _name: enabled["value"])
-        suspend = AsyncMock()
-        monkeypatch.setattr(h, "_suspend_research_loops_while_disabled", suspend)
+        asked: list[str] = []
+
+        def _is_enabled(name: str) -> bool:
+            asked.append(name)
+            return enabled["value"]
+
+        monkeypatch.setattr(h, "is_app_enabled", _is_enabled)
         poll = AsyncMock()
         monkeypatch.setattr(h, "_poll_workflow_campaign", poll)
         cid = await asyncio.to_thread(_campaign, execution_mode="workflow")
         await asyncio.to_thread(_running, cid)
         task = asyncio.ensure_future(h._watchdog_loop({"state": None}))
         try:
-            await async_wait_until(lambda: suspend.await_count > 0)
+            # A disabled app stands down: no campaign is polled while it is off.
+            await async_wait_until(lambda: len(asked) > 1)
+            assert poll.await_count == 0
             enabled["value"] = True
             await async_wait_until(lambda: poll.await_count > 0)
         finally:
@@ -941,7 +1020,7 @@ class TestTransitionSerialization:
         svc = SimpleNamespace(
             get_by_slot=MagicMock(return_value=loop), remove=AsyncMock(), update=AsyncMock()
         )
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        monkeypatch.setattr(h, "_autonudge_instance", lambda *_: svc)
         cid = await asyncio.to_thread(_campaign)
         await asyncio.to_thread(_running, cid, started_at=2000.0)
         counts = {cid: 1}
@@ -1180,22 +1259,17 @@ class TestLoopStopReasons:
 
     @pytest.mark.asyncio
     async def test_stop_loop_hands_the_reason_to_the_removal(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+        self, monkeypatch: pytest.MonkeyPatch, bound_ctx
     ):
-        from kiro_crew.autonudge import AutoNudgeService
-
-        svc = AutoNudgeService(base_dir=tmp_path / "autonudge")
-        await svc.start()
-        try:
-            await svc.add(slot_key="research-0123abcd", message="run", idle_secs=60)
-            monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
-            await h._stop_loop("0123abcd", remove=True, stop_reason="campaign_deleted")
-            assert svc.get_by_slot("research-0123abcd") is None
-        finally:
-            svc.stop()
-        stops = tmp_path / "autonudge" / "logs" / "autonudge_stops.jsonl"
-        records = [json.loads(line) for line in stops.read_text(encoding="utf-8").splitlines()]
-        assert [r["reason"] for r in records] == ["campaign_deleted"]
+        state = FakeState()
+        worker_slot(state, "0123abcd")
+        service: FakeAutoNudge = bound_ctx.chat_slots.service
+        loop = await service.add(slot_key="auto-research-0123abcd", message="run", idle_secs=60)
+        view = bound_ctx.chat_slots.nudges(state)
+        monkeypatch.setattr(h, "_autonudge_instance", lambda *_: view)
+        await h._stop_loop("0123abcd", remove=True, stop_reason="campaign_deleted")
+        assert service.get_by_slot("auto-research-0123abcd") is None
+        assert service.removed == [(loop.id, "campaign_deleted")]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("verdict", ["COMPLETE", "FAILED", "STOPPED"])
@@ -1207,11 +1281,12 @@ class TestLoopStopReasons:
         svc = SimpleNamespace(
             get_by_slot=MagicMock(return_value=loop), remove=AsyncMock(), update=AsyncMock()
         )
-        monkeypatch.setattr(h, "_autonudge_instance", lambda: svc)
+        monkeypatch.setattr(h, "_autonudge_instance", lambda *_: svc)
         monkeypatch.setattr(h, "_stalled_campaign_verdict", lambda *_a, **_kw: (status, None))
         cid = await asyncio.to_thread(_campaign)
         started = await asyncio.to_thread(_running, cid)
         await h._settle_campaign_from_watchdog(cid, [], {}, {}, observed_started_at=started)
+        # The app names a bare marker; the gateway stores it as app:<app>:<marker>.
         svc.update.assert_awaited_once_with(
             "L1", active=False, stopped_reason=f"campaign_{status.value}"
         )
@@ -1246,7 +1321,7 @@ class TestLogIdentity:
         messages = {
             "workflow poll failed": None,
             "emergent exploration failed": None,
-            "cannot launch loop": None,
+            "cannot launch the worker": None,
         }
         for record in caplog.records:
             for fragment in messages:

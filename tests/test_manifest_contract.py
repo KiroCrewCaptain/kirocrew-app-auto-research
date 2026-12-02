@@ -4,10 +4,12 @@ Kiro Crew adopts a user's built-in record onto this repository in place, at a
 pinned commit, with no consent dialog, so the tree must be something it can take
 over unchanged:
 
-- the same name, version, permissions, platform and ``defaultEnabled`` as the
-  built-in (``tests/fixtures/builtin-app.json`` is its manifest at the commit
-  this was ported from). A widened grant would be held back or force the app
-  off, and adoption refuses that;
+- the same name, permissions, platform and ``defaultEnabled`` as the built-in
+  (``tests/fixtures/builtin-app.json`` is its manifest at the commit this was
+  last brought up to). A widened grant would be held back or force the app off,
+  and adoption refuses that. The version is the repository's own release, never
+  below the built-in's: once Kiro Crew deletes its copy there is no wheel version
+  left to match, and the pin row names the commit;
 - hooks that load the way the gateway loads them: from their file path into a
   synthetic package, with the ``campaign`` subpackage reached relatively;
 - nothing that needs a build at install time, and no symlinks or file names a
@@ -177,10 +179,20 @@ class TestTheManifest(unittest.TestCase):
 
     def test_what_adoption_compares_is_the_builtins(self) -> None:
         manifest, builtin = _manifest(), _builtin()
-        for key in ("name", "version", "permissions", "dependencies", "defaultEnabled"):
+        for key in ("name", "permissions", "dependencies", "defaultEnabled"):
             with self.subTest(field=key):
                 self.assertEqual(manifest.get(key), builtin.get(key))
         self.assertEqual(manifest["platform"], builtin["platform"])
+
+    def test_the_version_is_a_release_at_or_after_the_builtins(self) -> None:
+        """Not compared for equality: the repository releases on its own, and once the
+        wheel copy is deleted no built-in version exists to match."""
+
+        def _parts(version: str) -> tuple[int, ...]:
+            self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+            return tuple(int(part) for part in version.split("."))
+
+        self.assertGreaterEqual(_parts(_manifest()["version"]), _parts(_builtin()["version"]))
 
     def test_declares_nothing_adoption_cannot_carry(self) -> None:
         manifest = _manifest()

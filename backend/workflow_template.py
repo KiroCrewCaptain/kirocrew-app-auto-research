@@ -11,8 +11,9 @@ synthesizes a report instead of exploring to the cap.
 This module itself is ordinary (non-sandboxed) Python — only the script is
 executed inside the workflow sandbox, so it obeys the engine's constraints: no
 imports, no eval/open/getattr/dunder, ``META`` pure-literal + ``async def
-workflow(ctx)``, and only the safe builtins + the ``ctx`` surface. It is validated
-by ``kiro_crew.workflows.validate.validate``.
+workflow(ctx)``, and only the safe builtins + the ``ctx`` surface. The gateway
+validates it with its own workflow validator before a run starts, and the tests
+run the same validator over the shipped file.
 """
 
 from __future__ import annotations

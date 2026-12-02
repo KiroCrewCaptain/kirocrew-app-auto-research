@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from . import LOGGER_NAME, untrusted
-from ..session_keys import is_campaign_id
+from ..session_keys import RESEARCH_SLOT_PREFIX, is_campaign_id
 from .._fs import (
     SQLITE_SIDECAR_SUFFIXES,
     enable_wal,
@@ -31,7 +31,7 @@ from .._fs import (
     read_json_or,
     write_text_owner_only_in_home,
 )
-from .._host import OnLoopDBGuard, app_data_dir, data_home
+from .._host import app_data_dir, data_home
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -261,13 +261,85 @@ def _safe_campaign_dir(campaign_id: str) -> Path | None:
 # --- Database ---
 
 
+#: The switch that turns an on-loop campaigns-DB open into a raise. The same name
+#: the gateway's own fully offloaded stores read (the e2e harness exports it).
+STRICT_ON_LOOP_ENV = "KIROCREW_STRICT_ON_LOOP_PERSIST"
+#: Turns the guard strict too, unless the switch above says no.
+DEV_MODE_ENV = "KIROCREW_DEV_MODE"
+_ENV_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_ENV_FALSY = frozenset({"0", "false", "no", "off"})
+
+
+class OnLoopStoreError(RuntimeError):
+    """The campaigns DB was opened on the event loop while the guard is strict."""
+
+
+class OnLoopDBGuard:
+    """Flag a blocking campaigns-DB open made on the event loop. The app's own guard.
+
+    Strict (``KIROCREW_STRICT_ON_LOOP_PERSIST`` truthy, or ``KIROCREW_DEV_MODE``
+    truthy with the switch unset) raises :class:`OnLoopStoreError`; otherwise one
+    warning per ``warn_interval_s`` on a monotonic clock, so a hot path cannot
+    flood the log. An open from a worker thread (no running loop) is the
+    sanctioned path and is never flagged.
+    """
+
+    def __init__(
+        self,
+        *,
+        label: str,
+        remedy: str,
+        strict_env: str = STRICT_ON_LOOP_ENV,
+        dev_mode_arms_strict: bool = True,
+        warn_interval_s: float = 60.0,
+    ) -> None:
+        self.label = label
+        self.remedy = remedy
+        self._strict_env = strict_env
+        self._include_dev_mode = dev_mode_arms_strict
+        self._warn_interval_s = warn_interval_s
+        self._warn_last: float | None = None
+        self._lock = threading.Lock()
+
+    def _strict(self) -> bool:
+        raw = os.environ.get(self._strict_env, "").strip().lower()
+        if raw in _ENV_TRUTHY:
+            return True
+        if raw in _ENV_FALSY:
+            return False
+        return (
+            self._include_dev_mode
+            and os.environ.get(DEV_MODE_ENV, "").strip().lower() in _ENV_TRUTHY
+        )
+
+    def reset_throttle(self) -> None:
+        """Forget the last warning, so the next on-loop open warns again."""
+        with self._lock:
+            self._warn_last = None
+
+    def check(self) -> None:
+        import asyncio
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        message = f"{self.label} opened on the event loop. {self.remedy}"
+        if self._strict():
+            raise OnLoopStoreError(message)
+        now = time.monotonic()
+        with self._lock:
+            if self._warn_last is not None and now - self._warn_last < self._warn_interval_s:
+                return
+            self._warn_last = now
+        logger.warning(message)
+
+
 # The campaigns DB carries a 30s busy timeout, so one on-loop lock wait can
 # outlast the 25s loop-stall watchdog budget and kill the gateway. All six call
-# sites are offloaded behind this guard, which delegates to the shared
-# implementation in ``kiro_crew.on_loop_db``. Defaults are deliberate: this
-# surface IS fully offloaded, so it stays on the shared
-# ``KIROCREW_STRICT_ON_LOOP_PERSIST`` switch (which the e2e harness exports) and
-# keeps the dev-mode arm, where a raise means genuinely new drift.
+# sites are offloaded behind this guard. This surface IS fully offloaded, so it
+# stays on the shared ``KIROCREW_STRICT_ON_LOOP_PERSIST`` switch and keeps the
+# dev-mode arm, where a raise means genuinely new drift.
 _ON_LOOP_DB_GUARD = OnLoopDBGuard(
     label="auto_research campaigns DB",
     remedy=(
@@ -375,6 +447,22 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             # agent's / backend's default — never a hardcoded id).
             if "model" not in cols:
                 conn.execute("ALTER TABLE campaigns ADD COLUMN model TEXT NOT NULL DEFAULT ''")
+            # The worker-slot key a campaign's agent-mode worker runs under. A
+            # campaign that ran before this column existed ran under the built-in's
+            # ``research-<cid>``, and keeps that slot and its transcript; any other
+            # campaign gets ``auto-research-<cid>`` on its first launch
+            # (``agent_mode``). Decided here, once, while every row predates it.
+            if "worker_slot_key" not in cols:
+                conn.execute("ALTER TABLE campaigns ADD COLUMN worker_slot_key TEXT")
+                conn.execute(
+                    "UPDATE campaigns SET worker_slot_key = ? || id "
+                    "WHERE started_at IS NOT NULL AND execution_mode != 'workflow'",
+                    (RESEARCH_SLOT_PREFIX,),
+                )
+            # The Knowledge Library source this campaign's findings were added as
+            # (the upload route's answer); the library has no read for an app.
+            if "knowledge_source_id" not in cols:
+                conn.execute("ALTER TABLE campaigns ADD COLUMN knowledge_source_id TEXT")
             conn.commit()
             _INITIALIZED_DBS.add(key)
         except Exception:
@@ -633,6 +721,14 @@ def _redact_campaign(campaign: dict) -> dict:
     return campaign
 
 
+#: Columns the app keeps for its own bookkeeping, never served to the page.
+_INTERNAL_COLUMNS = frozenset({"worker_slot_key", "knowledge_source_id"})
+
+
+def _public_row(row: sqlite3.Row) -> dict:
+    return {k: row[k] for k in row.keys() if k not in _INTERNAL_COLUMNS}
+
+
 def get_campaign(campaign_id: str) -> dict | None:
     if not _validate_campaign_id(campaign_id):
         return None
@@ -643,7 +739,7 @@ def get_campaign(campaign_id: str) -> dict | None:
         return None
     return _redact_campaign(
         {
-            **dict(row),
+            **_public_row(row),
             "findings": get_findings(campaign_id),
             "pending_question": _pending_question(campaign_id),
         }
@@ -654,7 +750,66 @@ def list_campaigns() -> list[dict]:
     db = _get_db()
     rows = db.execute("SELECT * FROM campaigns ORDER BY created_at DESC").fetchall()
     db.close()
-    return [_redact_campaign(dict(r)) for r in rows]
+    return [_redact_campaign(_public_row(r)) for r in rows]
+
+
+def _read_column(campaign_id: str, column: str) -> str | None:
+    """One bookkeeping column of a campaign row, ``None`` when unset or absent. Blocking."""
+    if column not in _INTERNAL_COLUMNS or not _validate_campaign_id(campaign_id):
+        return None
+    db = _get_db()
+    try:
+        row = db.execute(
+            f"SELECT {column} FROM campaigns WHERE id = ?", (campaign_id,)
+        ).fetchone()
+    finally:
+        db.close()
+    value = row[column] if row is not None else None
+    return value if isinstance(value, str) and value else None
+
+
+def _write_column(campaign_id: str, column: str, value: str | None) -> bool:
+    """Set one bookkeeping column; whether the row exists. Blocking."""
+    if column not in _INTERNAL_COLUMNS or not _validate_campaign_id(campaign_id):
+        return False
+    db = _get_db()
+    try:
+        db.execute("BEGIN")
+        cur = db.execute(f"UPDATE campaigns SET {column} = ? WHERE id = ?", (value, campaign_id))
+        db.commit()
+        return cur.rowcount > 0
+    finally:
+        db.close()
+
+
+def worker_slot_key(campaign_id: str) -> str | None:
+    """The worker-slot key recorded on the campaign, or ``None`` before its first launch."""
+    return _read_column(campaign_id, "worker_slot_key")
+
+
+def worker_slot_keys() -> dict[str, str | None]:
+    """Every campaign's recorded worker-slot key, by campaign id. Blocking."""
+    db = _get_db()
+    try:
+        rows = db.execute("SELECT id, worker_slot_key FROM campaigns").fetchall()
+    finally:
+        db.close()
+    return {row["id"]: row["worker_slot_key"] or None for row in rows}
+
+
+def record_worker_slot_key(campaign_id: str, key: str) -> bool:
+    """Record the worker-slot key a campaign's launch chose. Blocking."""
+    return _write_column(campaign_id, "worker_slot_key", key)
+
+
+def knowledge_source_id(campaign_id: str) -> str | None:
+    """The Knowledge Library source id the campaign's findings were added as, or ``None``."""
+    return _read_column(campaign_id, "knowledge_source_id")
+
+
+def record_knowledge_source_id(campaign_id: str, source_id: str | None) -> bool:
+    """Record (or clear) the Knowledge Library source the findings were added as. Blocking."""
+    return _write_column(campaign_id, "knowledge_source_id", source_id)
 
 
 def _campaign_execution_mode(campaign_id: str) -> str:
