@@ -454,11 +454,13 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             # (``agent_mode``). Decided here, once, while every row predates it.
             if "worker_slot_key" not in cols:
                 conn.execute("ALTER TABLE campaigns ADD COLUMN worker_slot_key TEXT")
-                conn.execute(
-                    "UPDATE campaigns SET worker_slot_key = ? || id "
-                    "WHERE started_at IS NOT NULL AND execution_mode != 'workflow'",
-                    (RESEARCH_SLOT_PREFIX,),
-                )
+                # A table from before ``started_at`` existed has no run to keep.
+                if "started_at" in cols:
+                    conn.execute(
+                        "UPDATE campaigns SET worker_slot_key = ? || id "
+                        "WHERE started_at IS NOT NULL AND execution_mode != 'workflow'",
+                        (RESEARCH_SLOT_PREFIX,),
+                    )
             # The Knowledge Library source this campaign's findings were added as
             # (the upload route's answer); the library has no read for an app.
             if "knowledge_source_id" not in cols:

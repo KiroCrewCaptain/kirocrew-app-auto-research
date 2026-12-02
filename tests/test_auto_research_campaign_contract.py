@@ -1150,15 +1150,16 @@ class TestCycleWriteFailure:
         bind_workflows(result=lambda _rid: snap)
         state = SimpleNamespace()
         findings = h._campaign_dir(cid) / "findings"
-        real_write = Path.write_text
+        real_write = h.storage.write_text_owner_only_in_home
 
-        def _failing_write(self: Path, *args: Any, **kwargs: Any) -> int:
-            if self.name == "cycle_002.json":
+        def _failing_write(path: Any, text: str) -> None:
+            if Path(path).name == "cycle_002.json":
                 raise OSError("disk full")
-            return real_write(self, *args, **kwargs)
+            real_write(path, text)
 
         with monkeypatch.context() as m:
-            m.setattr(Path, "write_text", _failing_write)
+            # The app's one writer of a cycle file (the backend SDK's owner-only open).
+            m.setattr(h.storage, "write_text_owner_only_in_home", _failing_write)
             with caplog.at_level(logging.ERROR, logger=_HANDLERS_LOGGER):
                 await h._poll_workflow_campaign(cid, state, started)
         assert sorted(p.name for p in findings.iterdir()) == ["cycle_001.json"]
