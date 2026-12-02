@@ -40,6 +40,8 @@
       "=/api/artifacts"
     ],
     "agentTurns": true,
+    "chatSlots": true,
+    "workerAutoApprove": true,
     "workflows": [
       "research"
     ]
