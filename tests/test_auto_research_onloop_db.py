@@ -41,6 +41,7 @@ from backend.handlers import (
     update_campaign_status,
 )
 from harness import mount as register_routes
+from workflow_seam_helpers import bind_workflows
 from kiro_crew.on_loop_db import OnLoopDBGuard, OnLoopStoreError
 
 
@@ -593,10 +594,8 @@ class TestGuardedTransition:
             "result": {"report": "# stale report"},
             "events": [],
         }
-        state = SimpleNamespace(
-            workflow_service=SimpleNamespace(result=MagicMock(return_value=snap))
-        )
-        await h._poll_workflow_campaign(cid, state, old_generation)
+        bind_workflows(result=MagicMock(return_value=snap))
+        await h._poll_workflow_campaign(cid, SimpleNamespace(), old_generation)
         row = await asyncio.to_thread(get_campaign, cid)
         assert row["status"] == CampaignStatus.RUNNING, (
             "stale poll terminated the replacement run"

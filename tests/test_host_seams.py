@@ -59,9 +59,17 @@ def _without(monkeypatch: pytest.MonkeyPatch, *missing: tuple[str, str]) -> None
 
 
 class TestCapabilityReport:
-    def test_a_full_level_2_host_reports_nothing(self, bound_ctx: FakeCtx) -> None:
+    def test_a_full_host_reports_nothing(self, bound_ctx: FakeCtx) -> None:
         bound_ctx.http_app = web.Application()
+        bound_ctx.workflows = SimpleNamespace()
         assert _host.capability_issues(bound_ctx) == []
+
+    def test_a_host_without_app_workflows_names_workflow_mode(self, bound_ctx: FakeCtx) -> None:
+        bound_ctx.http_app = web.Application()
+        assert _host.capability_issues(bound_ctx) == [
+            "workflow-mode campaigns cannot start: this Kiro Crew does not run an app's own "
+            "workflows (no ctx.workflows, App Kit level 35)"
+        ]
 
     def test_each_missing_seam_is_named_with_its_consequence(
         self, bound_ctx: FakeCtx, monkeypatch: pytest.MonkeyPatch

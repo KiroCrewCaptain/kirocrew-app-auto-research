@@ -39,7 +39,10 @@
       "=/api/knowledge/ingest",
       "=/api/artifacts"
     ],
-    "agentTurns": true
+    "agentTurns": true,
+    "workflows": [
+      "research"
+    ]
   },
   "backend": {
     "hooks": {

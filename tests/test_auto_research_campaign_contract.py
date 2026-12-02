@@ -45,6 +45,7 @@ from aiohttp.test_utils import make_mocked_request
 
 from backend import handlers as h
 from kiro_crew.testing.wait import async_wait_until, await_until
+from workflow_seam_helpers import bind_workflows
 
 BASE = "/api/apps/auto-research"
 _HANDLERS_LOGGER = "kirocrew.app.auto-research"
@@ -708,8 +709,8 @@ class TestPatchReach:
         await asyncio.to_thread(h._write_workflow_run_id, cid, "run-1")
         monkeypatch.setattr(h, "_campaign_run_is_current", lambda _cid, _started: False)
         snap = _investigation_snapshot("investigate: q", status="finished")
-        state = SimpleNamespace(workflow_service=SimpleNamespace(result=lambda _rid: snap))
-        await h._poll_workflow_campaign(cid, state, started)
+        bind_workflows(result=lambda _rid: snap)
+        await h._poll_workflow_campaign(cid, SimpleNamespace(), started)
         assert sse.events == []
         assert not (h._campaign_dir(cid) / "findings" / "cycle_001.json").exists()
 
@@ -742,8 +743,8 @@ class TestPatchReach:
         await asyncio.to_thread(h._write_workflow_run_id, cid, "run-1")
         monkeypatch.setattr(h, "_HAS_SECURITY", False)
         snap = {"status": "finished", "events": [], "result": {"report": "raw report"}}
-        state = SimpleNamespace(workflow_service=SimpleNamespace(result=lambda _rid: snap))
-        await h._poll_workflow_campaign(cid, state, started)
+        bind_workflows(result=lambda _rid: snap)
+        await h._poll_workflow_campaign(cid, SimpleNamespace(), started)
         report = (h._campaign_dir(cid) / "FINDINGS.md").read_text(encoding="utf-8")
         assert report == "[REDACTED]"
         await async_wait_until(lambda: sse.types() == ["complete"])
@@ -1011,9 +1012,9 @@ class TestDeleteIsFinal:
             assert release.wait(5)
             return snap
 
-        state = SimpleNamespace(
-            workflow_service=SimpleNamespace(result=_result, cancel=AsyncMock())
-        )
+        cancel = AsyncMock()
+        bind_workflows(result=_result, cancel=cancel)
+        state = SimpleNamespace()
         poll = asyncio.ensure_future(h._poll_workflow_campaign(cid, state, started))
         assert await asyncio.to_thread(entered.wait, 5)
         response = await h._handle_delete(
@@ -1025,7 +1026,7 @@ class TestDeleteIsFinal:
         assert not (h.research_dir() / cid).exists()
         assert await asyncio.to_thread(_row, cid) is None
         assert sse.events == []
-        state.workflow_service.cancel.assert_awaited_once_with("run-1")
+        cancel.assert_awaited_once_with("run-1")
 
     @pytest.mark.asyncio
     async def test_late_watchdog_callbacks_do_not_recreate_state(self):
@@ -1067,7 +1068,8 @@ class TestCycleWriteFailure:
         started = await asyncio.to_thread(_running, cid)
         await asyncio.to_thread(h._write_workflow_run_id, cid, "run-1")
         snap = _investigation_snapshot("investigate: one", "investigate: two")
-        state = SimpleNamespace(workflow_service=SimpleNamespace(result=lambda _rid: snap))
+        bind_workflows(result=lambda _rid: snap)
+        state = SimpleNamespace()
         findings = h._campaign_dir(cid) / "findings"
         real_write = Path.write_text
 
@@ -1126,8 +1128,8 @@ class TestEffectOrdering:
         started = await asyncio.to_thread(_running, cid)
         await asyncio.to_thread(h._write_workflow_run_id, cid, "run-1")
         snap = _investigation_snapshot("investigate: q", status="finished")
-        state = SimpleNamespace(workflow_service=SimpleNamespace(result=lambda _rid: snap))
-        await h._poll_workflow_campaign(cid, state, started)
+        bind_workflows(result=lambda _rid: snap)
+        await h._poll_workflow_campaign(cid, SimpleNamespace(), started)
         await async_wait_until(lambda: len(sse.events) == 2)
         assert sse.types() == ["new_finding", "complete"]
         report = (h._campaign_dir(cid) / "FINDINGS.md").read_text(encoding="utf-8")
@@ -1234,7 +1236,8 @@ class TestLogIdentity:
         def _boom(_run_id: str) -> dict:
             raise RuntimeError("engine down")
 
-        state = SimpleNamespace(workflow_service=SimpleNamespace(result=_boom))
+        bind_workflows(result=_boom)
+        state = SimpleNamespace()
         monkeypatch.setattr(h, "_should_finalize", MagicMock(side_effect=RuntimeError("x")))
         with caplog.at_level(logging.WARNING):
             await h._poll_workflow_campaign(cid, state, started)

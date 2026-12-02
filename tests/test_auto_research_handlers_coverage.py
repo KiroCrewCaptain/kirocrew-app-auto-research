@@ -60,6 +60,7 @@ from auto_research_handlers_coverage_helpers import (
     _write_finding,
 )
 from dashboard_owner_helpers import as_owner
+from workflow_seam_helpers import bind_workflows
 
 from backend import handlers as h
 from kiro_crew.testing.wait import async_wait_until
@@ -68,7 +69,9 @@ from kiro_crew.testing.wait import async_wait_until
 
 
 def _workflow_state(**svc_attrs: Any) -> SimpleNamespace:
-    return SimpleNamespace(workflow_service=SimpleNamespace(**svc_attrs))
+    """Bind a ``ctx.workflows`` over *svc_attrs*; the returned state carries no service."""
+    bind_workflows(**svc_attrs)
+    return SimpleNamespace()
 
 
 async def _drive_watchdog(app: Any, until, timeout: float = 10.0) -> bool:
@@ -185,7 +188,7 @@ class TestWorkflowRunFile:
 
 class TestLaunchWorkflow:
     @pytest.mark.asyncio
-    async def test_missing_workflow_service_fails_the_campaign(self, _isolate: Path, sse):
+    async def test_a_host_without_app_workflows_fails_the_campaign(self, _isolate: Path, sse):
         cid = _campaign(execution_mode="workflow")
         await h._launch_workflow(_mk("PATCH", cid, app=_app(state=SimpleNamespace())), cid)
         assert _status(cid) == h.CampaignStatus.FAILED
@@ -262,7 +265,7 @@ class TestStopWorkflow:
         h._write_workflow_run_id(cid, "run-9")
         service = _WorkflowRuns(**{"run-9": "running", "run-1": "running"})
         await h._stop_workflow(
-            _mk("PATCH", cid, app=_app(state=SimpleNamespace(workflow_service=service))), cid
+            _mk("PATCH", cid, app=_app(state=_workflow_state(cancel=service.cancel))), cid
         )
         assert service.runs == {"run-9": "cancelled", "run-1": "running"}
 
@@ -271,7 +274,7 @@ class TestStopWorkflow:
         cid = _campaign(execution_mode="workflow")
         service = _WorkflowRuns(**{"run-1": "running"})
         await h._stop_workflow(
-            _mk("PATCH", cid, app=_app(state=SimpleNamespace(workflow_service=service))), cid
+            _mk("PATCH", cid, app=_app(state=_workflow_state(cancel=service.cancel))), cid
         )
         assert service.runs == {"run-1": "running"}
 

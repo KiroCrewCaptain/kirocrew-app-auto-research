@@ -104,7 +104,7 @@ that needs it is refused or degraded, never run some other way, and
 |---|---|---|
 | `kiro_crew.autonudge.get_instance` and its stop-reason constants | `campaign/agent_mode.py:39-44` | Agent-mode start launches no worker (logged; the watchdog then settles the campaign as stalled). The constants fall back to the host's current literals. |
 | `kiro_crew.dashboard.chat_utils.slot_history_key` | `campaign/agent_mode.py:45`, `:315` | The worker slot's title is not persisted (the loop is still armed, as when the write failed in the built-in). |
-| `request.app["state"]`: `get_or_create_slot`, `get_slot`, `_slots`, `conversation_log`, `push_slot_title`, `push_slots_update`, `workflow_service`, `knowledge_store` | `campaign/agent_mode.py:228-338`, `campaign/watchdog.py:195`, `:386`, `:437`, `campaign/workflow_mode.py:93-187`, `handlers.py:541`, `:878`, `:907` | Read off the gateway's application exactly as the built-in did, each feature-detected where used: no state, no worker; no `workflow_service`, no workflow launch; no `knowledge_store`, `knowledge-status` says "not in the library" and `to-knowledge` answers 503. |
+| `request.app["state"]`: `get_or_create_slot`, `get_slot`, `_slots`, `conversation_log`, `push_slot_title`, `push_slots_update`, `knowledge_store` | `campaign/agent_mode.py:228-338`, `campaign/watchdog.py:195`, `:386`, `:437`, `handlers.py:541`, `:878`, `:907` | Read off the gateway's application exactly as the built-in did, each feature-detected where used: no state, no worker; no `knowledge_store`, `knowledge-status` says "not in the library" and `to-knowledge` answers 503. |
 | `request.app["knowledge_pipeline"]` | `handlers.py:911` | `to-knowledge` answers 503. |
 | `kiro_crew.knowledge.llm_pool.LLMPool` | `handlers.py:41`, `:1071` | No pool: the grill reports "unavailable" (the page offers manual sub-questions) and the report export renders FINDINGS.md mechanically, both paths the built-in already had. |
 | `kiro_crew.artifacts.{ArtifactStore,ArtifactNotFoundError}` | `campaign/publication.py:31` | `to-artifact` answers 503 and `report-status` answers `{slug: null}`, the built-in's import-failure behaviour. |
@@ -170,12 +170,11 @@ module loader and checks it).
 5. **Other dashboard internals behind each campaign.** Worker slots are created
    with `state.get_or_create_slot(name=..., app="auto-research")`, trusted by
    setting `slot._trust`, titled through `conversation_log` and
-   `push_slot_title`, driven by AutoNudge loops; workflow-mode campaigns start
-   Dynamic Workflow runs through `state.workflow_service`; exports go through
+   `push_slot_title`, driven by AutoNudge loops; exports go through
    `state.knowledge_store`, `knowledge_pipeline` and `ArtifactStore`. None of
    these is an App Kit seam. Generic seams would be: an app-owned chat slot
    API with a bounded trust grant (the 24 h auto-approve cap included), an
-   AutoNudge loop API scoped to the app's own slots, a workflow-start API, and
+   AutoNudge loop API scoped to the app's own slots, and
    knowledge-ingest and artifact-publish APIs. Until then a refactor of any of
    these in Kiro Crew can break this app silently; `minKiroCrewVersion` and the
    capability report are the only guards. Two level-2 seams now cover part of
@@ -196,8 +195,16 @@ module loader and checks it).
    and the report draft can move from `LLMPool` to `ctx.turns.run_oneshot`,
    and the two exports from the store objects to those routes through
    `ctx.app_token()`; the code here still uses the private objects until that
-   change. The workflow routes refuse every app-owned caller, so
-   workflow-mode campaigns keep `state.workflow_service`.
+   change. Workflow mode no longer reaches `state.workflow_service`: the
+   research script is `workflows/research.py`, declared in
+   `permissions.workflows` (the built-in declares the same id), and
+   `campaign/workflow_mode.py` starts, reads and cancels its run through
+   `ctx.workflows` (App Kit level 35, KiroCrew #26967), which runs it as this
+   app and answers only for the runs it started. The workflow routes still
+   refuse every app-owned caller. A host without the seam fails a workflow-mode
+   start with a reason and reports it in health; a run an older copy of the app
+   started through the private service reads as lost and the campaign settles
+   as failed after an hour, as a lost snapshot always did.
 6. **File helper drift.** `backend/_fs.py` uses the gateway's
    `owner_only_files`, `atomic_write.read_json_or` and `sqlite_wal.enable_wal`
    when present. Its fallbacks keep `0700` directories and `0600` files from
