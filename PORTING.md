@@ -205,6 +205,13 @@ module loader and checks it).
    start with a reason and reports it in health; a run an older copy of the app
    started through the private service reads as lost and the campaign settles
    as failed after an hour, as a lost snapshot always did.
+   The built-in now also declares `permissions.chatSlots` and
+   `permissions.workerAutoApprove`, and this manifest declares the same, so the
+   campaign worker can move onto `ctx.chat_slots` (its slot, title, model and
+   AutoNudge loop) and `ctx.auto_approve` (its bounded auto-approve grant) in
+   place of `get_or_create_slot`, the slot registry, the AutoNudge service and
+   the `slot._trust` flag. The code here still uses the private objects until
+   that change.
 6. **File helper drift.** `backend/_fs.py` uses the gateway's
    `owner_only_files`, `atomic_write.read_json_or` and `sqlite_wal.enable_wal`
    when present. Its fallbacks keep `0700` directories and `0600` files from
