@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import threading
 import time
 
 from .. import subquestion_queue as _sq
@@ -27,6 +28,19 @@ logger = logging.getLogger(LOGGER_NAME)
 
 _EMERGENT_FILENAME = "emergent_questions.json"
 _FINALIZE_FLAG = "finalize.flag"
+#: Written to ``guidance.txt`` once, when FINALIZE MODE is signaled.
+_FINALIZE_DIRECTIVE = (
+    "FINALIZE MODE — you are near the cycle budget. STOP opening new "
+    "sub-questions and STOP proposing emergent_questions.json. Use the "
+    "remaining cycles to CONSOLIDATE everything you have learned into a "
+    "clear, well-structured final answer to the main question in FINDINGS.md "
+    "(executive summary, key findings with evidence, and any open gaps). If "
+    "the Definition of Done is met, set verification.passed=true in your finding."
+)
+#: Held across the finalize flag check and the ``guidance.txt`` write, so a nudge on
+#: the request thread and the finalize signal on the watchdog's thread cannot cross.
+#: One lock for every campaign: both writes are small and rare.
+_guidance_lock = threading.Lock()
 #: Priority an emergent proposal gets when it names none, or names one that is
 #: not a finite number (``"high"``, ``null``, ``"nan"``, ``"inf"``).
 _DEFAULT_EMERGENT_PRIORITY = 0.5
@@ -253,20 +267,27 @@ def _enter_finalize(campaign_id: str) -> bool:
         return False
     (d / _EMERGENT_FILENAME).unlink(missing_ok=True)  # halt pending exploration
     flag = d / _FINALIZE_FLAG
-    if flag.exists():
-        return False  # already signaled — leave the guidance in place
-    flag.write_text(str(time.time()), encoding="utf-8")
-    storage.write_guidance(
-        campaign_id,
-        "FINALIZE MODE — you are near the cycle budget. STOP opening new "
-        "sub-questions and STOP proposing emergent_questions.json. Use the "
-        "remaining cycles to CONSOLIDATE everything you have learned into a "
-        "clear, well-structured final answer to the main question in FINDINGS.md "
-        "(executive summary, key findings with evidence, and any open gaps). If "
-        "the Definition of Done is met, set verification.passed=true in your finding.",
-    )
+    with _guidance_lock:
+        if flag.exists():
+            return False  # already signaled — leave the guidance in place
+        flag.write_text(str(time.time()), encoding="utf-8")
+        storage.write_guidance(campaign_id, _FINALIZE_DIRECTIVE)
     lifecycle._audit("campaign_finalize_mode", campaign_id)
     return True
+
+
+def _write_nudge(campaign_id: str, text: str) -> None:
+    """Write a user's nudge to ``guidance.txt``. Blocking; call off the loop.
+
+    A nudge replaces the one before it. Once FINALIZE MODE is signaled its
+    directive is never written again, so the nudge goes under it rather than
+    over it.
+    """
+    d = storage._safe_campaign_dir(campaign_id)
+    with _guidance_lock:
+        if d is not None and (d / _FINALIZE_FLAG).exists():
+            text = f"{_FINALIZE_DIRECTIVE}\n\n{text}"
+        storage.write_guidance(campaign_id, text)
 
 
 def _advance_exploration(campaign_id: str) -> None:

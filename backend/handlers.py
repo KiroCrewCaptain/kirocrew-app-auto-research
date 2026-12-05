@@ -32,6 +32,7 @@ from . import _gateway_api
 from .campaign import (
     LOGGER_NAME,
     agent_mode,
+    exploration,
     grill,
     lifecycle,
     publication,
@@ -792,7 +793,9 @@ async def _handle_nudge(request: web.Request) -> web.Response:
     text = body.get("text", "")
     if not text:
         return web.json_response({"error": "text required"}, status=400)
-    storage.write_guidance(cid, text)
+    if (not_string := string_field_error("text", text)) is not None:
+        return not_string
+    await asyncio.to_thread(exploration._write_nudge, cid, text)
     # If the agent paused awaiting input, clear the question and resume.
     # Guarded: a Stop/Pause that committed while this handler ran must win —
     # restoring RUNNING over it would resurrect a campaign with no worker.
