@@ -674,6 +674,7 @@ async def _handle_action(request: web.Request) -> web.Response:
                 body.get("name") or body.get("question") or parent["question"]
             ),
             "sub_questions": body.get("sub_questions", []),
+            "scope_constraints": body.get("scope_constraints", []),
             "sources": json.loads(parent["sources"] or "[]"),
             "max_cycles": body.get("max_cycles", 30),
             "idle_secs": body.get("idle_secs", lifecycle.DEFAULT_IDLE_SECS),
