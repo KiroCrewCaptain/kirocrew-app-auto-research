@@ -724,7 +724,7 @@ function CampaignDetail({ id, onBack, onFork, onOpen, anotherActive }: { id: str
   // Primary query: refreshed instantly via SSE invalidation; polls only as a
   // fallback when the SSE connection fails (react-query v5 has no useQuery
   // onSuccess, so we keep a single source-of-truth key instead of copying).
-  const { data: campaign } = useQuery<Campaign>({
+  const { data: campaign, isError: campaignFailed, error: campaignError } = useQuery<Campaign>({
     queryKey: ['research-campaign', id],
     queryFn: () => api.researchCampaign(id),
     refetchInterval: sseFailed ? 5000 : false,
@@ -778,6 +778,7 @@ function CampaignDetail({ id, onBack, onFork, onOpen, anotherActive }: { id: str
   const sendNudge = (text: string) => { if (!nudgeMut.isPending) { handoff.arm(); nudgeMut.mutate(text) } }
   const deleteMut = useMutation({ mutationFn: () => api.researchDelete(id), onSuccess: () => { setConfirmDelete(false); qc.invalidateQueries({ queryKey: ['research-campaigns'] }); onBack() } })
 
+  if (!campaign && campaignFailed) return <ErrorNotice message={errMsg(campaignError)} askAgent />
   if (!campaign) return <div className="text-sm text-muted">{i18nT('apps.autoResearch.researchLabPage.loading')}</div>
   const findings = campaign.findings || []
   const isActive = ACTIVE_STATUSES.includes(campaign.status)
@@ -907,7 +908,7 @@ export default function ResearchLabPage() {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [forkParentId, setForkParentId] = useState<string | null>(null)
   const qc = useQueryClient()
-  const { data: campaigns = [], isLoading } = useQuery<Campaign[]>({
+  const { data: campaigns = [], isLoading, isError, error: listError } = useQuery<Campaign[]>({
     queryKey: ['research-campaigns'],
     queryFn: () => api.researchCampaigns(),
     refetchInterval: (query) => {
@@ -937,7 +938,7 @@ export default function ResearchLabPage() {
       <button className="text-sm px-3 py-1.5 rounded-md bg-accent text-accent-fg disabled:opacity-50" disabled={!!active} onClick={() => setView('wizard')} title={active ? i18nT('apps.autoResearch.researchLabPage.one_campaign_at_a_time') : ''}>{i18nT('apps.autoResearch.researchLabPage.new_campaign_2')}</button>
     </div>
     <div className="text-xs text-muted mb-4 flex items-start gap-1"><Lock size={12} className="mt-0.5 shrink-0" /> <span><span className="font-medium">{i18nT('apps.autoResearch.researchLabPage.research_only')}</span> {i18nT('apps.autoResearch.researchLabPage.research_lab_investigates_and_reports_it_never_t')}</span></div>
-    {isLoading ? <div className="text-sm text-muted">{i18nT('apps.autoResearch.researchLabPage.loading')}</div> : campaigns.length === 0 ? (
+    {isLoading ? <div className="text-sm text-muted">{i18nT('apps.autoResearch.researchLabPage.loading')}</div> : isError && campaigns.length === 0 ? <ErrorNotice message={errMsg(listError)} askAgent /> : campaigns.length === 0 ? (
       <div className="text-center py-12">
         <FlaskConical size={48} className="mx-auto text-muted mb-3" />
         <div className="text-sm text-muted">{i18nT('apps.autoResearch.researchLabPage.run_autonomous_research_campaigns')}</div>
