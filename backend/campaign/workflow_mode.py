@@ -340,6 +340,21 @@ async def _poll_workflow_campaign(
                 if not report:
                     fs = (result or {}).get("findings") or []
                     report = "\n\n".join(str(x) for x in fs) if isinstance(fs, list) else ""
+                if (
+                    not report
+                    and not investigate
+                    and any(
+                        e.get("type") == "agent_finished" and not (e.get("data") or {}).get("ok")
+                        for e in events
+                    )
+                ):
+                    # The script skips a failed agent call and returns, so a run whose
+                    # calls failed (a provider rate limited or signed out) still ends
+                    # "finished". With a failed call, no finding and no report there is
+                    # nothing to complete: settle it like a failed run, as agent mode
+                    # does, and keep any earlier FINDINGS.md.
+                    status = "failed"
+            if status == "finished":
                 await asyncio.to_thread(
                     storage._write_text,
                     d.joinpath("FINDINGS.md"),
