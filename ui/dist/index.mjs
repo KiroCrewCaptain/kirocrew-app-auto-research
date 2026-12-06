@@ -2000,7 +2000,7 @@ function CampaignDetail({ id, onBack, onFork, onOpen, anotherActive }) {
 	const qc = useQueryClient();
 	const startBlockedId = useId();
 	const [sseFailed, setSseFailed] = useState(false);
-	const { data: campaign } = useQuery({
+	const { data: campaign, isError: campaignFailed, error: campaignError } = useQuery({
 		queryKey: ["research-campaign", id],
 		queryFn: () => api.researchCampaign(id),
 		refetchInterval: sseFailed ? 5e3 : false
@@ -2071,6 +2071,10 @@ function CampaignDetail({ id, onBack, onFork, onOpen, anotherActive }) {
 			qc.invalidateQueries({ queryKey: ["research-campaigns"] });
 			onBack();
 		}
+	});
+	if (!campaign && campaignFailed) return /* @__PURE__ */ jsx(ErrorNotice, {
+		message: errMsg(campaignError),
+		askAgent: true
 	});
 	if (!campaign) return /* @__PURE__ */ jsx("div", {
 		className: "text-sm text-muted",
@@ -2498,7 +2502,7 @@ function ResearchLabPage() {
 	const [selectedId, setSelectedId] = useState(null);
 	const [forkParentId, setForkParentId] = useState(null);
 	const qc = useQueryClient();
-	const { data: campaigns = [], isLoading } = useQuery({
+	const { data: campaigns = [], isLoading, isError, error: listError } = useQuery({
 		queryKey: ["research-campaigns"],
 		queryFn: () => api.researchCampaigns(),
 		refetchInterval: (query) => {
@@ -2592,6 +2596,9 @@ function ResearchLabPage() {
 			isLoading ? /* @__PURE__ */ jsx("div", {
 				className: "text-sm text-muted",
 				children: i18nT("apps.autoResearch.researchLabPage.loading")
+			}) : isError && campaigns.length === 0 ? /* @__PURE__ */ jsx(ErrorNotice, {
+				message: errMsg(listError),
+				askAgent: true
 			}) : campaigns.length === 0 ? /* @__PURE__ */ jsxs("div", {
 				className: "text-center py-12",
 				children: [
