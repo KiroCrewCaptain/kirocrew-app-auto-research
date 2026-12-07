@@ -2008,13 +2008,21 @@ function CampaignDetail({ id, onBack, onFork, onOpen, anotherActive }) {
 	useEffect(() => {
 		setSseFailed(false);
 		const es = new EventSource(campaignStreamUrl(id));
-		es.onmessage = () => {
+		const reread = () => {
 			qc.invalidateQueries({ queryKey: ["research-campaign", id] });
 			qc.invalidateQueries({ queryKey: ["research-report", id] });
 		};
+		let dropped = false;
+		es.onmessage = reread;
+		es.onopen = () => {
+			if (!dropped) return;
+			dropped = false;
+			setSseFailed(false);
+			reread();
+		};
 		es.onerror = () => {
+			dropped = true;
 			setSseFailed(true);
-			es.close();
 		};
 		return () => {
 			es.close();
