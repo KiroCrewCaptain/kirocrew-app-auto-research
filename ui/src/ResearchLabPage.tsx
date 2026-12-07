@@ -736,6 +736,8 @@ function CampaignDetail({ id, onBack, onFork, onOpen, anotherActive }: { id: str
     const es = new EventSource(campaignStreamUrl(id))
     es.onmessage = () => {
       qc.invalidateQueries({ queryKey: ['research-campaign', id] })
+      // The agent appends to the report every cycle; an open report follows the campaign.
+      qc.invalidateQueries({ queryKey: ['research-report', id] })
     }
     es.onerror = () => { setSseFailed(true); es.close() }
     return () => { es.close() }
@@ -751,7 +753,7 @@ function CampaignDetail({ id, onBack, onFork, onOpen, anotherActive }: { id: str
   // queues behind it and fires the instant it dismisses — tearing the app down
   // before the DELETE request below is ever sent.
   const [confirmDelete, setConfirmDelete] = useState(false)
-  const { data: reportData } = useQuery<{ report: string }>({ queryKey: ['research-report', id], queryFn: () => api.researchReport(id), enabled: showReport })
+  const { data: reportData } = useQuery<{ report: string }>({ queryKey: ['research-report', id], queryFn: () => api.researchReport(id), enabled: showReport, refetchInterval: sseFailed ? 5000 : false })
   // The campaign list polls only while some campaign is active, so it can miss one
   // started elsewhere. Start re-reads it from the gateway first (staleTime 0: the
   // app's query client never treats a read as stale) and sends nothing when

@@ -2010,6 +2010,7 @@ function CampaignDetail({ id, onBack, onFork, onOpen, anotherActive }) {
 		const es = new EventSource(campaignStreamUrl(id));
 		es.onmessage = () => {
 			qc.invalidateQueries({ queryKey: ["research-campaign", id] });
+			qc.invalidateQueries({ queryKey: ["research-report", id] });
 		};
 		es.onerror = () => {
 			setSseFailed(true);
@@ -2029,7 +2030,8 @@ function CampaignDetail({ id, onBack, onFork, onOpen, anotherActive }) {
 	const { data: reportData } = useQuery({
 		queryKey: ["research-report", id],
 		queryFn: () => api.researchReport(id),
-		enabled: showReport
+		enabled: showReport,
+		refetchInterval: sseFailed ? 5e3 : false
 	});
 	const handoff = useFocusHandoff();
 	const actionMut = useMutation({
