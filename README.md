@@ -257,10 +257,10 @@ kirodotdev/KiroCrew#36321, now on Kiro Crew `main`).
 
 ### What it needs from Kiro Crew
 
-Kiro Crew 0.13.0 or later (`minKiroCrewVersion`) serves the app's routes (App
-Kit level 1 structural route records). Everything else comes through public
-seams, all published by App Kit level 35, with two level-37 names detected when
-they are used:
+Kiro Crew 0.15.0 or later installs it (`minKiroCrewVersion`): it is the first
+stable release with App Kit level 37, and 0.14.x has level 20. The app reaches Kiro Crew
+only through public seams, all published by App Kit level 35, with two level-37
+names detected when they are used:
 
 - the App Kit context: `ctx.scrub` (redaction of everything the agent wrote
   before it is shown), `ctx.audit` (the security event log), `ctx.lifecycle`
