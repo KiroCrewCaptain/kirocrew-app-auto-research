@@ -730,16 +730,26 @@ function CampaignDetail({ id, onBack, onFork, onOpen, anotherActive }: { id: str
     refetchInterval: sseFailed ? 5000 : false,
   })
 
-  // SSE: instant updates; on connection error, fall back to polling above.
+  // SSE: instant updates; on connection error, fall back to polling above until
+  // the browser's own reconnect opens the stream again, then re-read what a
+  // message missed while it was down.
   useEffect(() => {
     setSseFailed(false)  // reset on id change so each campaign starts clean
     const es = new EventSource(campaignStreamUrl(id))
-    es.onmessage = () => {
+    const reread = () => {
       qc.invalidateQueries({ queryKey: ['research-campaign', id] })
       // The agent appends to the report every cycle; an open report follows the campaign.
       qc.invalidateQueries({ queryKey: ['research-report', id] })
     }
-    es.onerror = () => { setSseFailed(true); es.close() }
+    let dropped = false
+    es.onmessage = reread
+    es.onopen = () => {
+      if (!dropped) return
+      dropped = false
+      setSseFailed(false)
+      reread()
+    }
+    es.onerror = () => { dropped = true; setSseFailed(true) }
     return () => { es.close() }
   }, [id, qc])
   const [showNudge, setShowNudge] = useState(false)

@@ -573,7 +573,7 @@ describe('ResearchLabPage — campaign detail branches', () => {
     expect(vi.mocked(api.researchDelete)).not.toHaveBeenCalled()
   })
 
-  it('an SSE message refetches the campaign and an SSE error closes the stream', async () => {
+  it('an SSE message refetches the campaign and an SSE error leaves the stream to reconnect', async () => {
     vi.mocked(api.researchCampaigns).mockResolvedValue([ACTIVE])
     const user = userEvent.setup()
     renderPage()
@@ -586,7 +586,7 @@ describe('ResearchLabPage — campaign detail branches', () => {
     await waitFor(() =>
       expect(vi.mocked(api.researchCampaign).mock.calls.length).toBeGreaterThan(before))
     act(() => { es.onerror?.() })
-    expect(es.closed).toBe(true)
+    expect(es.closed).toBe(false)
   })
 
   it('a forked campaign links back to its parent', async () => {
